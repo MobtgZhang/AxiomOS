@@ -27,10 +27,14 @@ package body AxiomOS.Drivers.Registry is
    begin
       Id := 0;
       Result := Invalid_Argument;
+      if not Aligned (Description.PCI_Config, 4096) then return; end if;
       if Description.MMIO_Size /= 0 and then
         not Fits (Description.MMIO_Base, Description.MMIO_Size)
       then return; end if;
       for D of State.Devices loop
+         if D.State /= Unused and then D.PCI_Config /= 0 and then D.PCI_Config = Description.PCI_Config then
+            Result := Already_Exists; return;
+         end if;
          if D.State /= Unused and then D.MMIO_Size /= 0 and then
            Description.MMIO_Size /= 0 and then
            Description.MMIO_Base <= D.MMIO_Base + D.MMIO_Size - 1 and then
@@ -69,4 +73,27 @@ package body AxiomOS.Drivers.Registry is
       end loop;
       Result := Not_Found;
    end Bind;
+
+   procedure Match_PCI (State : in out Manager; Config : U64; Vendor, Product : U16;
+                        Id : out Natural; Result : out Status) is
+      Driver : Natural := 0;
+   begin
+      Id := 0;
+      Result := Invalid_Argument;
+      if Config = 0 then return; end if;
+      for Index in State.Drivers'Range loop
+         if State.Drivers (Index).Active and then State.Drivers (Index).Vendor = Vendor and then
+           State.Drivers (Index).Product = Product then
+            if Driver /= 0 then Result := Unsupported; return; end if;
+            Driver := Index;
+         end if;
+      end loop;
+      if Driver = 0 then Result := Not_Found; return; end if;
+      Discover (State, (Class => State.Drivers (Driver).Class, Vendor => Vendor, Product => Product,
+                        PCI_Config => Config, others => <>), Id, Result);
+      if Result = Success then
+         State.Devices (Id).Driver := Driver;
+         State.Devices (Id).State := Bound;
+      end if;
+   end Match_PCI;
 end AxiomOS.Drivers.Registry;
