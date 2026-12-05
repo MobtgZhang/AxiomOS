@@ -13,7 +13,7 @@ package AxiomOS.Types with Pure is
    type Status is (Success, Invalid_Argument, Out_Of_Memory, Not_Found,
                    Already_Exists, Permission_Denied, Busy, Would_Block,
                    No_Space, Bad_Handle, Unsupported, IO_Error, Corrupt,
-                   Timed_Out);
+                   Timed_Out, Copy_On_Write);
    Page_Size : constant U64 := 4096;
    function Fits (Base, Length : U64) return Boolean is
      (Length > 0 and then Base <= U64'Last - (Length - 1));

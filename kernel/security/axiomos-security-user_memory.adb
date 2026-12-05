@@ -5,17 +5,18 @@ package body AxiomOS.Security.User_Memory is
    begin
       Physical := 0;
       Result := Permission_Denied;
-      if not Memory.Virtual.Check_User (Space, Address, Length, Write) then return; end if;
-      for M of Space.Entries loop
-         if M.Active and then Address >= M.Virtual_Base and then
-           Address - M.Virtual_Base < M.Length and then
-           Length <= M.Length - (Address - M.Virtual_Base)
-         then
-            Physical := M.Physical_Base + Address - M.Virtual_Base;
+      if not Memory.Virtual.Check_User (Space, Address, Length, Write, Resident => True) then return; end if;
+      declare
+         Mapping : Memory.Virtual.Mapping renames Space.Entries (Memory.Virtual.Lookup (Space, Address));
+         Offset : constant U64 := Address - Mapping.Virtual_Base;
+      begin
+         if Length <= Mapping.Length - Offset and then
+           (Mapping.Frame_List = 0 or else Length <= Page_Size - Offset mod Page_Size) then
+            Physical := Memory.Virtual.Backing_Address (Mapping, Offset);
             Result := Success;
             return;
          end if;
-      end loop;
+      end;
       Result := Invalid_Argument;
    end Translate;
 end AxiomOS.Security.User_Memory;

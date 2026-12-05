@@ -8,9 +8,8 @@ package body Memory_Probe is
         Address => System.Storage_Elements.To_Address (16#10_0000_0000#);
       R : Sysapi.Word;
    begin
-      R := Sysapi.Call (7, 16#10_0000_0000#, 4096, 3);
+      R := Sysapi.Call (7, 16#10_0000_0000#, 4096, 11);
       if R = 16#10_0000_0000# then
-         Page := 42;
          R := Sysapi.Call (13, 16#10_0000_0000#, 4096, 1);
          if R = 0 then Page := 43; end if; -- Must fault on a read-only PTE.
       end if;

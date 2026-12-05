@@ -3,24 +3,27 @@ package body AxiomOS.Security.Copies is
    procedure Transfer (Space : Memory.Virtual.Address_Space; Address, Buffer, Length : U64;
                        To_User : Boolean; Result : out Status) is
       Cursor : U64 := Address;
-      Done, Count : U64 := 0;
+      Done, Count, Physical, Offset : U64 := 0;
    begin
       Result := Success;
       if Length = 0 then return; end if;
       Result := Permission_Denied;
-      if not Memory.Virtual.Check_User (Space, Address, Length, To_User) then return; end if;
+      if not Memory.Virtual.Check_User (Space, Address, Length, To_User, Resident => True) then return; end if;
       while Done < Length loop
-         for M of Space.Entries loop
-            if M.Active and then Cursor >= M.Virtual_Base and then Cursor - M.Virtual_Base < M.Length then
-               Count := U64'Min (Length - Done, M.Length - (Cursor - M.Virtual_Base));
-               if To_User then
-                  Move (M.Physical_Base + Cursor - M.Virtual_Base, Buffer + Done, Count);
-               else
-                  Move (Buffer + Done, M.Physical_Base + Cursor - M.Virtual_Base, Count);
-               end if;
-               Done := Done + Count; Cursor := Cursor + Count; exit;
+         declare
+            Mapping : Memory.Virtual.Mapping renames Space.Entries (Memory.Virtual.Lookup (Space, Cursor));
+         begin
+            Offset := Cursor - Mapping.Virtual_Base;
+            Count := U64'Min (Length - Done, Mapping.Length - Offset);
+            if Mapping.Frame_List /= 0 then
+               Count := U64'Min (Count, Page_Size - Offset mod Page_Size);
             end if;
-         end loop;
+            Physical := Memory.Virtual.Backing_Address (Mapping, Offset);
+            if To_User then Move (Physical, Buffer + Done, Count);
+            else Move (Buffer + Done, Physical, Count); end if;
+            Done := Done + Count;
+            Cursor := Cursor + Count;
+         end;
       end loop;
       Result := Success;
    end Transfer;
