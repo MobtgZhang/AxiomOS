@@ -32,7 +32,7 @@ kernel/main -> memory, smp, scheduler, vfs, io, drivers, process, jobs, sync, sy
 - `kernel/sync`：票据自旋锁、带属主校验的互斥锁与有界信号量，泛型注入 HAL 原子原语（CAS/Fetch_Add/Pause），宿主测试可注入纯 Ada 替身。
 - `kernel/vfs`：路径、文件对象、最长分量前缀挂载路由、嵌套卸载及打开引用、tmpfs、只读 ustar initramfs。
 - `kernel/io`：带代次句柄、权限收缩复制、退出关闭、seek/stat、流式读写及设备 I/O。
-- `kernel/drivers`：设备/驱动匹配、资源冲突、启动/停止回调、PCI 枚举和并发串行化 VirtIO 块驱动；停止须确认 DMA 静止。
+- `kernel/drivers`：设备/驱动匹配、资源冲突、启动/停止回调、PCI 枚举、PCI 队列中断分发、一致性 DMA 缓冲，以及 VirtIO Block 和 Entropy 驱动；停止须确认 DMA 静止。
 - `kernel/process`：进程生命周期、地址空间、凭据与 ELF 用户映像。
 - `kernel/syscall`：版本化调用号、参数验证和派发；各 ISA 陷入入口独立。
 - `kernel/ipc`：有界消息与背压。
@@ -66,5 +66,7 @@ kernel/main -> memory, smp, scheduler, vfs, io, drivers, process, jobs, sync, sy
 `HAL.Counter` 仅提供目标计数器频率，`HAL.Clock` 统一转为微秒；x86 PIT/TSC、ARM CNTFRQ、RISC-V timebase/RHCT、LoongArch CPUCFG 留在 arch。`HAL.Secondary` 提供 Boot_CPU/Prepare/Start，`HAL.Discovery` 只返回平台拓扑；公共 SMP 逻辑不选择 ISA。
 
 VFS 对 Storage.Volumes 使用统一的卷/文件对象，六种磁盘格式不依赖 ISA。驱动公共代码通过 Raw 和 HAL 执行 MMIO/屏障；PCI、VirtIO 是总线/设备协议，不属于 CPU 架构。具体串口地址与指令实现留在平台或 arch。
+
+块设备启动路径先通过 ACPI/PCI 找到功能并登记配置地址，经注册表匹配后才调用驱动启动。停止时先确认设备复位，再关闭总线主控并释放 DMA 页。当前仍是单个 VirtIO 块实例，IRQ 和 DMA 尚不是通用设备资源接口。
 
 接口层次不表示所有原始设计目标已完成。当前实现范围、并发前提和未完成部分分别见 README、locking.md、filesystems.md 和 abi.md。
