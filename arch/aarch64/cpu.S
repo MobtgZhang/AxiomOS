@@ -82,6 +82,8 @@ axiom_fetch_add:
 
 .text
 .global axiom_fence
+.global axiom_io_fence
+axiom_io_fence:
 axiom_fence:
     dsb sy
     ret

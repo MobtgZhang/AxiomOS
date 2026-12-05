@@ -65,6 +65,11 @@ axiom_fence:
     fence rw,rw
     ret
 
+.global axiom_io_fence
+axiom_io_fence:
+    fence iorw,iorw
+    ret
+
 .text
 .global axiom_ticks
 axiom_ticks:

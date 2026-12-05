@@ -2,6 +2,8 @@ with Interfaces;
 with AxiomOS.Raw;
 package body AxiomOS.HAL.MMU is
    use type U64;
+   procedure Flush_Local with Import, Convention => C,
+     External_Name => "axiom_mmu_flush_local";
    Mask : constant U64 := 16#0000_FFFF_FFFF_F000#;
    NX : constant U64 := 16#4000_0000_0000_0000#;
    procedure Switch_Root (Root : U64)
@@ -15,7 +17,7 @@ package body AxiomOS.HAL.MMU is
    procedure Create (Pages : in out Memory.Physical.Allocator;
                      Info : Boot.Protocol.Boot_Info; Root : out U64;
                      Result : out Status) is
-      L1, L0, P, Flags : U64;
+      Directory, L1, L0, P, Flags : U64;
    begin
       Root := 0;
       if Info.Kernel_Base >= 2 ** 32 then Result := Unsupported; return; end if;
@@ -23,12 +25,17 @@ package body AxiomOS.HAL.MMU is
       if Result /= Success then
          Destroy (Pages, Root); Root := 0; return;
       end if;
+      New_Table (Pages, Directory, Result);
+      if Result /= Success then
+         Destroy (Pages, Root); Root := 0; return;
+      end if;
+      Raw.Store64 (Root, Directory);
       for G in 0 .. 3 loop
          New_Table (Pages, L1, Result);
          if Result /= Success then
             Destroy (Pages, Root); Root := 0; return;
          end if;
-         Raw.Store64 (Root + U64 (G) * 8, L1);
+         Raw.Store64 (Directory + U64 (G) * 8, L1);
          for I in 0 .. 511 loop
             New_Table (Pages, L0, Result);
             if Result /= Success then
@@ -55,12 +62,12 @@ package body AxiomOS.HAL.MMU is
    begin
       Result := Invalid_Argument;
       if Root = 0 or else not Aligned (Root, Page_Size) or else
-        Physical_Base >= 2 ** 48 or else Virtual_Base >= 2 ** 38 or else
+        Physical_Base >= 2 ** 48 or else Virtual_Base > Memory.Virtual.User_Limit or else
         not Aligned (Virtual_Base, 4096) or else not Aligned (Physical_Base, 4096)
         or else not Rights.Readable or else (Rights.Writable and Rights.Executable)
-        or else (Rights.Device and Rights.Executable) or else Virtual_Base >= 2 ** 38
+        or else (Rights.Device and Rights.Executable)
       then return; end if;
-      for Level in reverse 1 .. 2 loop
+      for Level in reverse 1 .. 3 loop
          Slot := Table + (Interfaces.Shift_Right (Virtual_Base, 12 + 9 * Level) and 511) * 8;
          Next := Raw.Load64 (Slot) and Mask;
          if Next = 0 then
@@ -84,8 +91,9 @@ package body AxiomOS.HAL.MMU is
       D, Span : U64;
    begin
       Physical_Base := 0; Rights := (others => False); Result := Invalid_Argument;
-      if Root = 0 or else not Aligned (Root, Page_Size) or else Virtual_Base >= 2 ** 38 then return; end if;
-      for Level in reverse 0 .. 2 loop
+      if Root = 0 or else not Aligned (Root, Page_Size) or else
+        Virtual_Base > Memory.Virtual.User_Limit then return; end if;
+      for Level in reverse 0 .. 3 loop
          D := Raw.Load64 (Table + (Interfaces.Shift_Right (Virtual_Base, 12 + Level * 9) and 511) * 8);
          if D = 0 then Result := Not_Found; return; end if;
          if Level = 0 then
@@ -102,38 +110,44 @@ package body AxiomOS.HAL.MMU is
 
    procedure Unmap_Page (Pages : in out Memory.Physical.Allocator;
                          Root, Virtual_Base : U64; Result : out Status) is
-      type Path is array (Natural range 0 .. 2) of U64;
+      type Path is array (Natural range 0 .. 3) of U64;
       Tables, Slots : Path := (others => 0);
       Table : U64 := Root;
       D : U64;
-      Lowest : Natural := 2;
+      Lowest : Natural := 3;
+      Reclaimed : Natural := 0;
       Empty : Boolean;
       S : Status;
    begin
       Result := Invalid_Argument;
       if Root = 0 or else not Aligned (Root, Page_Size) or else
-        not Aligned (Virtual_Base, Page_Size) or else Virtual_Base >= 2 ** 38 then return; end if;
+        not Aligned (Virtual_Base, Page_Size) or else
+        Virtual_Base > Memory.Virtual.User_Limit then return; end if;
       Result := Not_Found;
-      for Level in reverse 0 .. 2 loop
+      for Level in reverse 0 .. 3 loop
          Lowest := Level; Tables (Level) := Table;
          Slots (Level) := Table + (Interfaces.Shift_Right (Virtual_Base, 12 + 9 * Level) and 511) * 8;
          D := Raw.Load64 (Slots (Level));
          exit when D = 0;
          if Level = 0 then
-            if Level /= 0 or else not ((D and 12) = 12) then Result := Permission_Denied; return; end if;
+            if (D and 12) /= 12 then Result := Permission_Denied; return; end if;
             Raw.Store64 (Slots (Level), 0); Result := Success; exit;
          end if;
          Table := D and Mask;
       end loop;
       -- Also prune a partially built path after a failed Map_Page allocation.
-      for Level in Lowest .. 1 loop
+      for Level in Lowest .. 2 loop
          Empty := True;
          for I in 0 .. 511 loop
             if Raw.Load64 (Tables (Level) + U64 (I) * 8) /= 0 then Empty := False; exit; end if;
          end loop;
          exit when not Empty;
          Raw.Store64 (Slots (Level + 1), 0);
-         Memory.Physical.Release (Pages, Tables (Level), 1, S);
+         Reclaimed := Reclaimed + 1;
+      end loop;
+      if Result = Success or else Reclaimed /= 0 then Flush_Local; end if;
+      for Offset in 1 .. Reclaimed loop
+         Memory.Physical.Release (Pages, Tables (Lowest + Offset - 1), 1, S);
       end loop;
    end Unmap_Page;
 
@@ -167,6 +181,6 @@ package body AxiomOS.HAL.MMU is
          Memory.Physical.Release (Pages, Table, 1, S);
       end Walk;
    begin
-      if Root /= 0 then Walk (Root, 2); end if;
+      if Root /= 0 then Walk (Root, 3); end if;
    end Destroy;
 end AxiomOS.HAL.MMU;

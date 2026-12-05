@@ -1,4 +1,43 @@
 .text
+.global axiom_enable_kernel_irqs
+axiom_enable_kernel_irqs:
+    msr daifclr, #2
+    isb
+    ret
+.macro save_kernel_switch
+    stp x19, x20, [sp, #-96]!
+    stp x21, x22, [sp, #16]
+    stp x23, x24, [sp, #32]
+    stp x25, x26, [sp, #48]
+    stp x27, x28, [sp, #64]
+    stp x29, x30, [sp, #80]
+    mov x3, sp
+    str x3, [x0]
+.endm
+.global axiom_switch_kernel
+axiom_switch_kernel:
+    save_kernel_switch
+    mov sp, x1
+    ldp x21, x22, [sp, #16]
+    ldp x23, x24, [sp, #32]
+    ldp x25, x26, [sp, #48]
+    ldp x27, x28, [sp, #64]
+    ldp x29, x30, [sp, #80]
+    ldp x19, x20, [sp], #96
+    ret
+.global axiom_start_kernel
+axiom_start_kernel:
+    save_kernel_switch
+    mov sp, x1
+    blr x2
+    b axiom_halt
+.global axiom_mmu_flush_local
+axiom_mmu_flush_local:
+    dsb nshst
+    tlbi vmalle1
+    dsb nsh
+    isb
+    ret
 .global axiom_switch_root
 axiom_switch_root:
     dsb sy
@@ -33,13 +72,45 @@ axiom_context_setup:
     adrp x1, axiom_exception_vectors
     add x1, x1, :lo12:axiom_exception_vectors
     msr vbar_el1, x1
-    adrp x1, axiom_user_kernel_stack
-    add x1, x1, :lo12:axiom_user_kernel_stack
-    str x0, [x1]
+    mrs x1, cpacr_el1
+    bic x1, x1, #(3 << 20)
+    msr cpacr_el1, x1
+    msr tpidr_el1, x0
     isb
     mov x0, #1
     ret
 1:  mov x0, #0
+    ret
+.global axiom_context_cpu
+axiom_context_cpu:
+    mrs x0, tpidr_el1
+    ldr x0, [x0, #16]
+    ret
+.global axiom_program_timer
+axiom_program_timer:
+    cbz x0, 1f
+    msr cntv_tval_el0, x0
+    mov x0, #1
+1:  msr cntv_ctl_el0, x0
+    isb
+    ret
+.global axiom_block_wait_window
+axiom_block_wait_window:
+    msr daifclr, #2
+    isb
+    nop
+    msr daifset, #2
+    isb
+    ret
+.global axiom_idle_irq
+axiom_idle_irq:
+    dsb sy
+    wfi
+    msr daifclr, #2
+    isb
+    nop
+    msr daifset, #2
+    isb
     ret
 .global axiom_enter_user
 axiom_enter_user:
@@ -49,19 +120,20 @@ axiom_enter_user:
     stp x25, x26, [sp, #48]
     stp x27, x28, [sp, #64]
     stp x29, x30, [sp, #80]
-    adrp x2, axiom_saved_kernel_sp
-    add x2, x2, :lo12:axiom_saved_kernel_sp
+    mov x6, x2
+    mov x7, x3
+    mrs x2, tpidr_el1
     mov x3, sp
     str x3, [x2]
     msr elr_el1, x0
     msr sp_el0, x1
-    mov x2, #0x3c0
+    mov x2, #0x340
     msr spsr_el1, x2
-    adrp x2, axiom_user_kernel_stack
-    add x2, x2, :lo12:axiom_user_kernel_stack
-    ldr x2, [x2]
+    mrs x2, tpidr_el1
+    ldr x2, [x2, #8]
     mov sp, x2
-    mov x0, xzr
+    cbnz x6, axiom_resume_user
+    mov x0, x7
     mov x1, xzr
     mov x2, xzr
     mov x3, xzr
@@ -93,10 +165,22 @@ axiom_enter_user:
     mov x29, xzr
     mov x30, xzr
     eret
+axiom_resume_user:
+    sub sp, sp, #272
+    mov x2, sp
+    mov x3, #17
+1:  ldp x4, x5, [x6], #16
+    stp x4, x5, [x2], #16
+    subs x3, x3, #1
+    b.ne 1b
+    b axiom_restore_user
+.global axiom_set_user_return
+axiom_set_user_return:
+    str x1, [x0]
+    ret
 .global axiom_leave_user
 axiom_leave_user:
-    adrp x1, axiom_saved_kernel_sp
-    add x1, x1, :lo12:axiom_saved_kernel_sp
+    mrs x1, tpidr_el1
     ldr x1, [x1]
     mov sp, x1
     ldp x19, x20, [sp]
@@ -109,20 +193,28 @@ axiom_leave_user:
     ret
 .balign 2048
 axiom_exception_vectors:
-.rept 8
+.rept 5
+    b axiom_kernel_exception
+    .balign 128
+.endr
+    b axiom_kernel_irq
+    .balign 128
+.rept 2
     b axiom_kernel_exception
     .balign 128
 .endr
     b axiom_user_sync
     .balign 128
-.rept 7
+    b axiom_user_irq
+    .balign 128
+.rept 6
     b axiom_kernel_exception
     .balign 128
 .endr
 axiom_kernel_exception:
     bl axiom_kernel_fault
     b axiom_halt
-axiom_user_sync:
+.macro axiom_save_user
     sub sp, sp, #272
     stp x0, x1, [sp]
     stp x2, x3, [sp, #16]
@@ -143,6 +235,41 @@ axiom_user_sync:
     mrs x4, elr_el1
     mrs x5, spsr_el1
     stp x4, x5, [sp, #248]
+    mrs x4, sp_el0
+    str x4, [sp, #264]
+.endm
+axiom_user_irq:
+    axiom_save_user
+    mov x0, #1
+    bl axiom_aarch64_irq
+    cbz x0, axiom_restore_user
+    cmp x0, #2
+    b.eq axiom_user_shootdown_irq
+    cmp x0, #3
+    b.eq axiom_block_reschedule
+    mov x0, sp
+    mov x1, #272
+    bl axiom_user_tick
+    b axiom_halt
+axiom_user_shootdown_irq:
+    mov x0, sp
+    mov x1, #272
+    bl axiom_user_shootdown
+    b axiom_halt
+axiom_block_reschedule:
+    mov x0, sp
+    mov x1, #272
+    bl axiom_user_block_ready
+    b axiom_halt
+axiom_kernel_irq:
+    axiom_save_user
+    mov x0, #0
+    bl axiom_aarch64_irq
+    cbz x0, axiom_restore_user
+    bl axiom_kernel_tick
+    b axiom_restore_user
+axiom_user_sync:
+    axiom_save_user
     mrs x4, esr_el1
     lsr x5, x4, #26
     cmp x5, #0x15
@@ -152,10 +279,16 @@ axiom_user_sync:
     mov x1, x0
     mov x0, x8
     bl axiom_user_dispatch
+    mov x4, #0x8000000000000000
+    cmp x0, x4
+    b.eq axiom_park_syscall
     str x0, [sp]
+axiom_restore_user:
     ldp x4, x5, [sp, #248]
     msr elr_el1, x4
     msr spsr_el1, x5
+    ldr x4, [sp, #264]
+    msr sp_el0, x4
     ldp x0, x1, [sp]
     ldp x2, x3, [sp, #16]
     ldp x4, x5, [sp, #32]
@@ -174,13 +307,15 @@ axiom_user_sync:
     ldr x30, [sp, #240]
     add sp, sp, #272
     eret
+axiom_park_syscall:
+    str xzr, [sp]
+    mov x0, sp
+    mov x1, #272
+    bl axiom_user_park
+    b axiom_halt
 axiom_user_abort:
     mrs x0, far_el1
     mov x1, x4
-    bl axiom_user_fault
-    b axiom_halt
-.bss
-.balign 8
-axiom_saved_kernel_sp: .quad 0
-axiom_user_kernel_stack: .quad 0
+    bl axiom_user_memory_fault
+    b axiom_restore_user
 .section .note.GNU-stack,"",@progbits

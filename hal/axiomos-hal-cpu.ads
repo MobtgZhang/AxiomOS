@@ -2,6 +2,8 @@ with AxiomOS.Types; use AxiomOS.Types;
 package AxiomOS.HAL.CPU with Preelaborate is
    procedure Serial_Put (Value : U32)
      with Import, Convention => C, External_Name => "axiom_serial_put";
+   function Serial_Try_Get return U32
+     with Import, Convention => C, External_Name => "axiom_serial_try_get";
    procedure Halt with Import, Convention => C,
      External_Name => "axiom_halt", No_Return;
    procedure Disable_Interrupts with Import, Convention => C,
@@ -26,6 +28,7 @@ package AxiomOS.HAL.CPU with Preelaborate is
    procedure Release (Address : U64)
      with Import, Convention => C, External_Name => "axiom_release";
    procedure Fence with Import, Convention => C, External_Name => "axiom_fence";
+   procedure IO_Fence with Import, Convention => C, External_Name => "axiom_io_fence";
    function Ticks return U64
      with Import, Convention => C, External_Name => "axiom_ticks";
 end AxiomOS.HAL.CPU;

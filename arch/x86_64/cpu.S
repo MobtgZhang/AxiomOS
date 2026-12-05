@@ -89,6 +89,8 @@ axiom_ticks:
 
 .text
 .global axiom_fence
+.global axiom_io_fence
+axiom_io_fence:
 axiom_fence:
     mfence
     ret

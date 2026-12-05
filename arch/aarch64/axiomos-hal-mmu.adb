@@ -2,6 +2,8 @@ with Interfaces;
 with AxiomOS.Raw;
 package body AxiomOS.HAL.MMU is
    use type U64;
+   procedure Flush_Local with Import, Convention => C,
+     External_Name => "axiom_mmu_flush_local";
    Mask : constant U64 := 16#0000_FFFF_FFFF_F000#;
    XN : constant U64 := 16#0060_0000_0000_0000#;
    procedure Switch_Root (Root : U64)
@@ -114,6 +116,7 @@ package body AxiomOS.HAL.MMU is
       Table : U64 := Root;
       D : U64;
       Lowest : Natural := 3;
+      Reclaimed : Natural := 0;
       Empty : Boolean;
       S : Status;
    begin
@@ -140,7 +143,11 @@ package body AxiomOS.HAL.MMU is
          end loop;
          exit when not Empty;
          Raw.Store64 (Slots (Level + 1), 0);
-         Memory.Physical.Release (Pages, Tables (Level), 1, S);
+         Reclaimed := Reclaimed + 1;
+      end loop;
+      if Result = Success or else Reclaimed /= 0 then Flush_Local; end if;
+      for Offset in 1 .. Reclaimed loop
+         Memory.Physical.Release (Pages, Tables (Lowest + Offset - 1), 1, S);
       end loop;
    end Unmap_Page;
 
