@@ -12,6 +12,7 @@ package body AxiomOS.IO.Streams is
    begin
       Position := 0; Result := Bad_Handle;
       if I = 0 then return; end if;
+      if Table.Entries (I).IO_Pending then Result := Busy; return; end if;
       Result := Unsupported;
       if FS.Nodes (Table.Entries (I).Node).Kind /= VFS.Regular then return; end if;
       Base := (case Origin is when Beginning => 0,
@@ -47,6 +48,7 @@ package body AxiomOS.IO.Streams is
       Count := 0;
       Result := Bad_Handle;
       if I = 0 then return; end if;
+      if Table.Entries (I).IO_Pending then Result := Busy; return; end if;
       Result := Permission_Denied;
       if not Table.Entries (I).Permissions.Read then return; end if;
       VFS.Mounts.Read (FS, Table.Entries (I).Node, Table.Entries (I).Offset,
@@ -63,6 +65,7 @@ package body AxiomOS.IO.Streams is
       Count := 0;
       Result := Bad_Handle;
       if I = 0 then return; end if;
+      if Table.Entries (I).IO_Pending then Result := Busy; return; end if;
       Result := Permission_Denied;
       if not Table.Entries (I).Permissions.Write then return; end if;
       if FS.Nodes (Table.Entries (I).Node).Kind = VFS.Character_Device then

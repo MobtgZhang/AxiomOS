@@ -2,6 +2,7 @@ with AxiomOS.Types; use AxiomOS.Types;
 package AxiomOS.Boot.Protocol with Preelaborate is
    Magic_Value : constant U64 := 16#4158_494F_4D4F_5331#;
    ABI_Version : constant U32 := 2;
+   Allow_EXT_Data_Write : constant U32 := 2;
    type Boot_Info is record
       Magic : U64 := Magic_Value;
       Version : U32 := ABI_Version;

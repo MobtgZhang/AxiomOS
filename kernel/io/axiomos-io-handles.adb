@@ -13,7 +13,8 @@ package body AxiomOS.IO.Handles is
    end Resolve;
    procedure Open (Table : in out Handle_Table; FS : in out VFS.File_System;
                    Path : String; Permissions : Rights;
-                   Value : out Handle; Result : out Status) is
+                   Value : out Handle; Result : out Status;
+                   Backend : Storage.Read_Operation := null; Reader : Storage.Read_Operation := null) is
       Node : VFS.Node_Id;
    begin
       Value := Invalid_Handle;
@@ -21,7 +22,7 @@ package body AxiomOS.IO.Handles is
          Result := Invalid_Argument;
          return;
       end if;
-      VFS.Mounts.Lookup (FS, Path, Node, Result);
+      VFS.Mounts.Lookup (FS, Path, Node, Result, Backend, Reader);
       if Result /= Success then return; end if;
       if FS.Nodes (Node).Kind not in VFS.Regular | VFS.Character_Device then
          Result := Invalid_Argument;
@@ -51,6 +52,7 @@ package body AxiomOS.IO.Handles is
    begin
       Result := Bad_Handle;
       if I = 0 then return; end if;
+      if Table.Entries (I).IO_Pending then Result := Busy; return; end if;
       if FS.Nodes (Table.Entries (I).Node).Open_Count = 0 then Result := Corrupt; return; end if;
       FS.Nodes (Table.Entries (I).Node).Open_Count := FS.Nodes (Table.Entries (I).Node).Open_Count - 1;
       Table.Entries (I).Active := False;
@@ -74,6 +76,7 @@ package body AxiomOS.IO.Handles is
    begin
       Value := Invalid_Handle; Result := Bad_Handle;
       if J = 0 then return; end if;
+      if Table.Entries (J).IO_Pending then Result := Busy; return; end if;
       Result := Permission_Denied;
       if (Permissions.Read and then not Table.Entries (J).Permissions.Read) or else
         (Permissions.Write and then not Table.Entries (J).Permissions.Write) then return; end if;
@@ -90,6 +93,40 @@ package body AxiomOS.IO.Handles is
             Result := Success; return;
          end if;
       end loop;
-      Result := No_Space;
+   Result := No_Space;
    end Duplicate;
+   procedure Pass (Table : in out Handle_Table; FS : in out VFS.File_System;
+                   Source : Handle; Value : out Handle; Result : out Status) is
+      J : constant Natural := Resolve (Table, Source);
+      Node : VFS.Node_Id;
+      Offset : U64;
+   begin
+      Value := Invalid_Handle;
+      Result := Bad_Handle;
+      if J = 0 then return; end if;
+      if Table.Entries (J).IO_Pending then Result := Busy; return; end if;
+      Node := Table.Entries (J).Node;
+      Offset := Table.Entries (J).Offset;
+      for I in Table.Entries'Range loop
+         if not Table.Entries (I).Active and then
+           Table.Entries (I).Generation /= 0
+         then
+            Table.Entries (I).Active := True;
+            Table.Entries (I).Node := Node;
+            Table.Entries (I).Offset := Offset;
+            Table.Entries (I).Permissions := Table.Entries (J).Permissions;
+            FS.Nodes (Node).Open_Count := FS.Nodes (Node).Open_Count + 1;
+            Value := Handle (U64 (Table.Entries (I).Generation) * 256 + U64 (I));
+            --  Invalidate the source: the right moved, it was not copied.
+            FS.Nodes (Table.Entries (J).Node).Open_Count :=
+              FS.Nodes (Table.Entries (J).Node).Open_Count - 1;
+            Table.Entries (J).Active := False;
+            Table.Entries (J).Generation :=
+              Table.Entries (J).Generation + 1;
+            Result := Success;
+            return;
+         end if;
+      end loop;
+      Result := No_Space;
+   end Pass;
 end AxiomOS.IO.Handles;

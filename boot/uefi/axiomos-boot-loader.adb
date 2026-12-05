@@ -10,7 +10,7 @@ with AxiomOS.HAL.CPU;
 with AxiomOS.Architecture;
 with AxiomOS.Raw;
 package body AxiomOS.Boot.Loader is
-   use type U16, U32, U64, Menu.Selection, Menu.Action;
+   use type U8, U16, U32, U64, Menu.Selection, Menu.Action;
    package EFI renames Firmware.UEFI;
    procedure Show (Choice : Menu.Selection) is
    begin
@@ -75,6 +75,17 @@ package body AxiomOS.Boot.Loader is
       Info := To_Info (Info_Base);
       Info.all := (others => <>);
       Info.Flags := (if Choice = Menu.Diagnostics then 1 else 0);
+      declare
+         Option_Base, Option_Length : U64;
+      begin
+         EFI.Files.Load ("\axiomos\ext-write.opt", Option_Base, Option_Length, Result);
+         if Result = Success then
+            if Option_Length = 1 and then Raw.Load8 (Option_Base) = Character'Pos ('1') then
+               Info.Flags := Info.Flags or Protocol.Allow_EXT_Data_Write;
+            end if;
+            S := EFI.Free_Pool (Option_Base);
+         end if;
+      end;
       EFI.Files.Load ("\axiomos\kernel.elf", Kernel_File, Kernel_Length, Result);
       if Result /= Success then HAL.Console.Panic ("kernel.elf read"); end if;
       Images.Load_Kernel (Kernel_File, Kernel_Length,

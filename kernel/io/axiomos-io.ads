@@ -13,6 +13,7 @@ package AxiomOS.IO with Preelaborate is
       Generation : U32 := 1;
       Permissions : Rights;
       Active : Boolean := False;
+      IO_Pending : Boolean := False;
    end record;
    type Entry_Array is array (Positive range 1 .. Max_Handles) of Handle_Entry;
    type Handle_Table is record

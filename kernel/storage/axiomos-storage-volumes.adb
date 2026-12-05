@@ -5,7 +5,8 @@ with AxiomOS.Storage.Endian;
 with AxiomOS.VFS.Paths;
 package body AxiomOS.Storage.Volumes is
    use type U64;
-   procedure Mount (Disk : Device; V : out Volume; Result : out Status) is
+   procedure Mount (Disk : Device; V : out Volume; Result : out Status;
+                    Allow_Data_Write : Boolean := False) is
       Boot : Bytes (0 .. 511); Super : Bytes (0 .. 1);
    begin
       V := (Disk => Disk, others => <>);
@@ -14,7 +15,7 @@ package body AxiomOS.Storage.Volumes is
       if Endian.Text (Boot, 3, "NTFS    ") then NTFS.Mount (V, Result); return; end if;
       Storage.Read (Disk, 1080, Super, Result);
       if Result /= Success then return; end if;
-      if Endian.LE (Super, 0, 2) = 16#EF53# then Ext.Mount (V, Result);
+      if Endian.LE (Super, 0, 2) = 16#EF53# then Ext.Mount (V, Result, Allow_Data_Write);
       else FAT.Mount (V, Result); end if;
    end Mount;
    procedure Lookup (V : Volume; Path : String; Item : out File_Object; Result : out Status) is
@@ -52,4 +53,10 @@ package body AxiomOS.Storage.Volumes is
          when Unknown => null;
       end case;
    end Read_File;
+   procedure Write_File (V : Volume; Item : File_Object; Offset : U64;
+                         Buffer : Bytes; Count : out Natural; Result : out Status) is
+   begin
+      Count := 0; Result := Permission_Denied;
+      if V.Kind in EXT2 | EXT3 | EXT4 then Ext.Write_File (V, Item, Offset, Buffer, Count, Result); end if;
+   end Write_File;
 end AxiomOS.Storage.Volumes;
