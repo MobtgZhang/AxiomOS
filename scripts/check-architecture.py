@@ -5,7 +5,7 @@ import re
 
 ROOT = Path(__file__).resolve().parents[1]
 ARCHES = ('x86_64', 'aarch64', 'riscv64', 'loongarch64')
-BACKENDS = ('context', 'counter', 'mmu', 'secondary')
+BACKENDS = ('context', 'counter', 'interrupts', 'mmu', 'secondary', 'timer')
 errors = []
 
 for directory in ('kernel', 'hal'):
@@ -30,7 +30,7 @@ for arch in ARCHES:
             errors.append(f'arch/{arch}/{name}: missing backend')
         if (ROOT / 'platform' / f'qemu-{arch}' / name).exists():
             errors.append(f'platform/qemu-{arch}/{name}: ISA backend belongs in arch/')
-    for name in ('axiomos-architecture.ads', 'context.S', 'cpu.S', 'secondary.S', 'syscall.S'):
+    for name in ('axiomos-architecture.ads', 'context.S', 'cpu.S', 'extended.S', 'secondary.S', 'syscall.S'):
         if not (ROOT / 'arch' / arch / name).is_file():
             errors.append(f'arch/{arch}/{name}: missing ISA mechanism')
     if not (ROOT / 'platform' / f'qemu-{arch}' / 'axiomos-hal-discovery.adb').is_file():

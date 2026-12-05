@@ -59,32 +59,42 @@ def build(arch):
     for unit, entry, output_name in [('user_init.adb', 'user_entry', 'init'),
                                       ('isolation_probe.adb', 'probe_entry', 'isolation-probe'),
                                       ('memory_probe.adb', 'memory_probe_entry', 'memory-probe'),
-                                      ('unmap_probe.adb', 'unmap_probe_entry', 'unmap-probe')]:
+                                      ('unmap_probe.adb', 'unmap_probe_entry', 'unmap-probe'),
+                                      ('block_wait_probe.adb', 'block_wait_probe_entry', 'block-wait-probe'),
+                                      ('preempt_probe.adb', 'preempt_probe_entry', 'preempt-probe'),
+                                      ('preempt_probe.adb', 'shared_preempt_probe_entry', 'shared-preempt-probe'),
+                                      ('persist_probe.adb', 'persist_probe_entry', 'persist-probe')]:
         run(['gprbuild', '-p', '-c', '-P', 'user.gpr', f'-XARCH={arch}',
              f'-XADA_CC={cc}', unit])
         run([cc, *flags, '-c', ROOT / f'arch/{arch}/syscall.S', '-o', user_objects / 'syscall.o'])
+        extra = []
+        if unit == 'preempt_probe.adb':
+            extra = [user_objects / 'fp-probe.o']
+            run([cc, *flags, '-c', ROOT / f'arch/{arch}/fp-probe.S', '-o', *extra])
+            extra.append(user_objects / 'block_wait_probe.o')
         run([cc, *flags, '-nostdlib', '-static', '-no-pie', '-Wl,--build-id=none,-z,max-page-size=4096',
              f'-Wl,-T,{ROOT / "toolchains/user.ld"},-e,{entry}', '-o', directory / output_name,
-             user_objects / unit.replace('.adb', '.o'), user_objects / 'syscall.o'])
+             user_objects / unit.replace('.adb', '.o'), user_objects / 'syscall.o', *extra])
         # Debug symbols remain in the original image, not in the bounded initramfs.
         run([('strip' if arch == 'x86_64' else f'{arch}-linux-gnu-strip'),
              '-o', directory / f'{output_name}.elf', directory / output_name])
     for kind, main, entry in [('loader', 'axiomos-boot-loader.adb', 'efi_entry'),
                                ('kernel', 'axiomos-kernel-main.adb', 'axiom_kernel_entry')]:
+        image_flags = flags + (['-mabi=lp64s'] if arch == 'loongarch64' and kind == 'kernel' else [])
         objects = directory / kind / 'obj'
         objects.mkdir(parents=True, exist_ok=True)
         run(['gprbuild', '-p', '-c', '-j0', '-P', 'freestanding.gpr',
              f'-XARCH={arch}', f'-XKIND={kind}', f'-XADA_CC={cc}',
              main, 'axiomos-runtime.adb'])
         asm = objects / 'cpu.o'
-        run([cc, *flags, '-c', '-fPIC', *(['-DAXIOM_LOADER'] if kind == 'loader' else []), ROOT / f'arch/{arch}/cpu.S', '-o', asm])
-        run([cc, *flags, '-c', '-fPIC', ROOT / f'platform/qemu-{arch}/serial.S', '-o', objects / 'serial.o'])
+        run([cc, *image_flags, '-c', '-fPIC', *(['-DAXIOM_LOADER'] if kind == 'loader' else []), ROOT / f'arch/{arch}/cpu.S', '-o', asm])
+        run([cc, *image_flags, '-c', '-fPIC', ROOT / f'platform/qemu-{arch}/serial.S', '-o', objects / 'serial.o'])
         if kind == 'kernel':
-            run([cc, *flags, '-c', '-fPIC', ROOT / f'arch/{arch}/secondary.S', '-o', objects / 'ap.o'])
-        if kind == 'kernel':
-            run([cc, *flags, '-c', '-fPIC', ROOT / f'arch/{arch}/context.S', '-o', objects / 'context.o'])
+            run([cc, *image_flags, '-c', '-fPIC', ROOT / f'arch/{arch}/secondary.S', '-o', objects / 'ap.o'])
+            for source in ('context', 'extended', 'fp-probe'):
+                run([cc, *image_flags, '-c', '-fPIC', ROOT / f'arch/{arch}/{source}.S', '-o', objects / f'{source}.o'])
         output = directory / f'{kind}.elf'
-        run([cc, *flags, '-nostdlib', '-shared', '-Wl,-Bsymbolic,--no-undefined',
+        run([cc, *image_flags, '-nostdlib', '-shared', '-Wl,-Bsymbolic,--no-undefined',
              '-Wl,--build-id=none,-z,max-page-size=4096',
              f'-Wl,-T,{ROOT / "toolchains/image.ld"},-e,{entry}',
              '-o', output, *sorted(objects.glob('*.o'))])
@@ -106,7 +116,8 @@ def build(arch):
                                ('bin/', None), ('bin/init', (directory / 'init.elf').read_bytes()),
                                ('bin/isolation-probe', (directory / 'isolation-probe.elf').read_bytes()),
                                ('bin/memory-probe', (directory / 'memory-probe.elf').read_bytes()),
-                               ('bin/unmap-probe', (directory / 'unmap-probe.elf').read_bytes())]:
+                               ('bin/unmap-probe', (directory / 'unmap-probe.elf').read_bytes()),
+                               ('bin/preempt-probe', (directory / 'preempt-probe.elf').read_bytes())]:
             info = tarfile.TarInfo(name)
             info.mtime = 0
             info.mode = 0o755 if contents is None else 0o444

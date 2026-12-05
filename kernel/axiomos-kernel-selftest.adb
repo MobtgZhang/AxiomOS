@@ -17,6 +17,11 @@ with AxiomOS.HAL.CPU;
 with AxiomOS.HAL.MMU;
 with AxiomOS.Kernel.Locks;
 with AxiomOS.Jobs;
+with AxiomOS.Process.Domains;
+with AxiomOS.Scheduler.Waits;
+with AxiomOS.Scheduler.EEVDF;
+with AxiomOS.Memory.Buddy;
+with AxiomOS.Memory.VMA;
 package body AxiomOS.Kernel.Selftest is
    use type U64, U32, U16, Memory.Physical.Owner;
    procedure Require (Condition : Boolean; Message : String) is
@@ -39,10 +44,12 @@ package body AxiomOS.Kernel.Selftest is
          HAL.MMU.Create (Arena, Info, Root, S);
          Require (S = Out_Of_Memory and Root = 0 and Arena.Available = Budget,
                   "MMU allocation rollback");
-         for I in 0 .. Budget - 1 loop
-            Require (Arena.Metadata (I).Kind = Memory.Physical.Free and
-                     Arena.Metadata (I).References = 0, "MMU rollback ownership");
-         end loop;
+         if Budget > 0 then
+            Memory.Physical.Allocate (Arena, Budget, Page_Size, Memory.Physical.Kernel, Root, S);
+            Require (S = Success and Root = Backing, "MMU rollback ownership");
+            Memory.Physical.Release (Arena, Root, Budget, S);
+            Require (S = Success and Arena.Available = Budget, "MMU rollback release");
+         end if;
       end loop;
       Memory.Physical.Release (State.Pages, Backing, 4, S);
       Require (S = Success, "MMU test release");
@@ -60,13 +67,9 @@ package body AxiomOS.Kernel.Selftest is
       --  map (about 2053 table pages); size the arena for the most expensive
       --  backend. Every page is reclaimed by Destroy below.
       Walk_Pages : constant := 2100;
-      --  Four scattered 4 KiB mappings that force new PDPT/PD/PT
-      --  allocations and 2 MiB splits on every backend. All addresses stay
-      --  below the Sv39 2**38 limit so one source runs on all four ISAs;
-      --  on x86-64 and AArch64 the walk still traverses all four levels.
       VA : constant array (1 .. 4) of U64 :=
         (16#0000_0000_0000_1000#, 16#0000_0000_2040_1000#,
-         16#0000_0000_4080_1000#, 16#0000_0001_00BF_F000#);
+         16#0000_0000_4080_1000#, 16#0000_0081_00BF_F000#);
    begin
       Memory.Physical.Allocate (State.Pages, Walk_Pages, Page_Size,
                                 Memory.Physical.Kernel, Region, S);
@@ -146,9 +149,9 @@ package body AxiomOS.Kernel.Selftest is
    begin
       Initialize (State.Job_Table);
       Set_Page_Limit (State.Job_Table, 9);
-      Submit (State.Job_Table, "/bin/init", 3, Jobs.System, 1000, 1, Low, S);
+      Submit (State.Job_Table, "/bin/init", 3, Jobs.System, 1000, 1, 0, Low, S);
       Require (S = Success, "job submit low");
-      Submit (State.Job_Table, "/bin/other", 7, Jobs.Interactive, 1000, 9, High, S);
+      Submit (State.Job_Table, "/bin/other", 7, Jobs.Interactive, 1000, 9, 0, High, S);
       Require (S = Success and High /= Low, "job submit high");
       Admit (State.Job_Table, Program, Program_Length, Pages, High, S);
       Require (S = Success and then Program (1 .. Program_Length) = "/bin/other" and then
@@ -173,6 +176,151 @@ package body AxiomOS.Kernel.Selftest is
       Require (Count (State.Job_Table, Empty) = Max_Jobs, "job table drained");
       HAL.Console.Line ("AXIOM:JOBS:PASS");
    end Check_Jobs;
+
+   --  ADR-0002 M1..M6 policy cores, on the real kernel image.
+   procedure Check_Waits is
+      use AxiomOS.Scheduler.Waits;
+      Item : Wait_Channel;
+      A, B : Token;
+      Thread : U32;
+      Count : Natural;
+      S : Status;
+   begin
+      Initialize (Item);
+      Sleep (Item, 11, A, S);
+      Require (S = Success and A /= No_Token, "wait sleep");
+      Sleep (Item, 22, B, S);
+      Require (S = Success and B /= A, "wait second sleeper");
+      Require (Waiters (Item) = 2, "wait count");
+      Wake_One (Item, A, Thread, S);
+      Require (S = Success and Thread = 11, "wait wake one");
+      Wake_One (Item, A, Thread, S);
+      Require (S = Bad_Handle, "wait stale token");
+      Wake_All (Item, Count);
+      Require (Count = 1, "wait wake all");
+      Wake_All (Item, Count);
+      Require (Count = 0 and Waiters (Item) = 0, "wait drained");
+      HAL.Console.Line ("AXIOM:WAITS:PASS");
+   end Check_Waits;
+
+   procedure Check_VMA is
+      use AxiomOS.Memory.VMA;
+      Item : Table;
+      S : Status;
+   begin
+      Initialize (Item);
+      Map (Item, 16#1000#, 16#2000#,
+           (Readable => True, Writable => True, others => False),
+           Anonymous, 0, 0, S);
+      Require (S = Success, "VMA map");
+      Map (Item, 16#2000#, 16#1000#,
+           (Readable => True, others => False), Anonymous, 0, 0, S);
+      Require (S = Already_Exists, "VMA overlap");
+      Require (Fault (Item, 16#1FFF#, True, False) = Success, "VMA write");
+      Require (Fault (Item, 16#4000#, False, False) = Not_Found,
+               "VMA unmapped");
+      Protect (Item, 16#1000#, 16#1000#,
+               (Readable => True, others => False), S);
+      Require (S = Success and Areas (Item) = 2, "VMA split");
+      Require (Fault (Item, 16#1000#, True, False) = Permission_Denied,
+               "VMA protected");
+      Unmap (Item, 16#1000#, 16#2000#, S);
+      Require (S = Success and Areas (Item) = 0, "VMA unmap");
+      HAL.Console.Line ("AXIOM:VMA:PASS");
+   end Check_VMA;
+
+   procedure Check_Buddy is
+      use AxiomOS.Memory.Buddy;
+      use type CPU_Index;
+      Item : Allocator;
+      Region : constant U64 := 16#2_0000_0000#;
+      A, B : U64;
+      S : Status;
+      Cache : CPU_Index := 0;
+   begin
+      Initialize (Item, Region, Max_Pages, S);
+      Require (S = Success and Free_Pages (Item) = Max_Pages,
+               "buddy init");
+      Allocate (Item, 8, Unmovable, A, S);
+      Require (S = Success and A = Region, "buddy fallback alloc");
+      Allocate (Item, 8, Movable, B, S);
+      Require (S = Success and B = Region + 256 * Page_Size,
+               "buddy split alloc");
+      Release (Item, A, 8, S);
+      Require (S = Success, "buddy release");
+      Release (Item, B, 8, S);
+      Require (S = Success and Free_Pages (Item) = Max_Pages,
+               "buddy coalesce");
+      Release (Item, B, 8, S);
+      Require (S = Invalid_Argument, "buddy double free");
+      Alloc_Page (Item, Cache, Movable, A, S);
+      Require (S = Success and A = Region, "buddy cache page");
+      Alloc_Page (Item, Cache, Movable, B, S);
+      Require (S = Success and B = Region + Page_Size, "buddy cache next");
+      Alloc_Page (Item, Cache, Movable, A, S);
+      Require (S = Success, "buddy burst refill");
+      Free_Page (Item, Cache, B, S);
+      Require (S = Success, "buddy cache free");
+      HAL.Console.Line ("AXIOM:BUDDY:PASS");
+   end Check_Buddy;
+
+   procedure Check_EEVDF is
+      use AxiomOS.Scheduler.EEVDF;
+      State : Manager;
+      A, B : Entity_Id;
+      S : Status;
+   begin
+      Initialize (State);
+      Pick (State, A, S);
+      Require (S = Not_Found, "eevdf empty pick");
+      Enqueue (State, 1024, 3, A, S);
+      Require (S = Success and A /= No_Entity, "eevdf enqueue");
+      Enqueue (State, 512, 3, B, S);
+      Require (S = Success, "eevdf second");
+      Pick (State, A, S);
+      Require (S = Success, "eevdf heavy first");
+      Tick (State);
+      Tick (State);
+      Tick (State);
+      Pick (State, B, S);
+      Require (S = Success and B /= A, "eevdf yield to light");
+      Tick (State);
+      Tick (State);
+      Tick (State);
+      Pick (State, A, S);
+      Require (S = Success and A /= B, "eevdf round robin");
+      Remove (State, B, S);
+      Require (S = Success, "eevdf remove");
+      Remove (State, B, S);
+      Require (S = Bad_Handle, "eevdf stale id");
+      HAL.Console.Line ("AXIOM:EEVDF:PASS");
+   end Check_EEVDF;
+
+   procedure Check_Domains is
+      use AxiomOS.Process.Domains;
+      use type Domain_Id;
+      Table : AxiomOS.Process.Domains.Table;
+      First : Domain_Id;
+      Bound : Limits;
+      S : Status;
+   begin
+      Initialize (Table);
+      Bound := (Pages => 10, Handles => 0, Threads => 0, Weight => 100);
+      Create (Table, Bound, First, S);
+      Require (S = Success and First /= No_Domain, "domain create");
+      Charge (Table, First, Pages, 6, S);
+      Require (S = Success and Holding (Table, First, Pages) = 6,
+               "domain charge");
+      Charge (Table, First, Pages, 5, S);
+      Require (S = Out_Of_Memory, "domain bound");
+      Charge (Table, First, Pages, 4, S);
+      Require (S = Success, "domain fill");
+      Refund (Table, First, Pages, 10, S);
+      Require (S = Success, "domain refund");
+      Destroy (Table, First, S);
+      Require (S = Success and Count (Table) = 0, "domain destroy");
+      HAL.Console.Line ("AXIOM:RSRC:PASS");
+   end Check_Domains;
 
    procedure Run (Info : Boot.Protocol.Boot_Info) is
       S : Status;
@@ -240,7 +388,7 @@ package body AxiomOS.Kernel.Selftest is
       Drivers.Registry.Register_Driver (State.Devices, Drivers.Serial, 0, 0, Driver, S);
       Require (S = Success, "serial driver register");
       Drivers.Registry.Discover (State.Devices,
-        (Drivers.Discovered, Drivers.Serial, 0, 0, 0, 0, 0, 0), Device, S);
+        (Class => Drivers.Serial, others => <>), Device, S);
       Require (S = Success, "serial discover");
       Drivers.Registry.Bind (State.Devices, Device, S);
       Require (S = Success, "serial driver bind");
@@ -249,5 +397,10 @@ package body AxiomOS.Kernel.Selftest is
       HAL.Console.Line ("AXIOM:DRIVERS:PASS");
       Check_Sync;
       Check_Jobs;
+      Check_Waits;
+      Check_VMA;
+      Check_Buddy;
+      Check_EEVDF;
+      Check_Domains;
    end Run;
 end AxiomOS.Kernel.Selftest;

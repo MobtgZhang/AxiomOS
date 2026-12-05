@@ -25,6 +25,8 @@ def make():
         for block in range(0, 256, 2):
             output.seek(block * 4096)
             output.write(bytes([block % 251 + 1]) * 4096)
+    for name in ('large.bin', 'sparse.bin'):
+        (TREE / name).chmod(0o666)
     (TREE / 'tree').mkdir(exist_ok=True)
     (TREE / 'tree/deep.txt').write_bytes(b'nested directory\n')
     for kind in ('ext2', 'ext3', 'ext4', 'fat16', 'fat32', 'ntfs'):

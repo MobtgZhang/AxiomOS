@@ -18,7 +18,7 @@ project User is
             for Default_Switches ("Ada") use Common &
               ("-march=rv64imac_zicsr_zifencei", "-mabi=lp64", "-mcmodel=medany", "-mno-relax");
          when "loongarch64" =>
-            for Default_Switches ("Ada") use Common & ("-march=loongarch64", "-mabi=lp64d");
+            for Default_Switches ("Ada") use Common & ("-march=loongarch64", "-mabi=lp64d", "-msimd=none");
          when others => null;
       end case;
    end Compiler;

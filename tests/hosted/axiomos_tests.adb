@@ -5,8 +5,14 @@ with Test_Copies;
 with Test_Drivers;
 with Test_Sync;
 with Test_Jobs;
+with Test_Waits;
+with Test_VMA;
+with Test_Buddy;
+with Test_EEVDF;
+with Test_Domains;
 with AxiomOS.Types; use AxiomOS.Types;
 with AxiomOS.Memory.Physical;
+with AxiomOS.Raw;
 with AxiomOS.Memory.Virtual;
 with AxiomOS.SMP.Topology;
 with AxiomOS.SMP.Startup;
@@ -63,17 +69,110 @@ begin
    Memory.Physical.Allocate_Below (PMM, 1, 4096, 16#2000#, Memory.Physical.Kernel, B, S);
    pragma Assert (S = Success and B = 16#1000#);
    Memory.Physical.Release (PMM, B, 1, S);
+   pragma Assert (S = Success);
+   Memory.Physical.Allocate_Below (PMM, 2, 16#4000#, 16#6000#, Memory.Physical.DMA, A, S);
+   pragma Assert (S = Success and A = 16#4000#);
+   Memory.Physical.Allocate_Below (PMM, 1, 4096, 16#4000#, Memory.Physical.Kernel, B, S);
+   pragma Assert (S = Success and B = 16#1000#);
+   Memory.Physical.Release (PMM, B, 2, S);
+   pragma Assert (S = Invalid_Argument and PMM.Available = 13);
+   Memory.Physical.Release (PMM, A + 4096, 1, S);
+   pragma Assert (S = Success);
+   Memory.Physical.Release (PMM, A, 1, S);
+   pragma Assert (S = Success);
+   Memory.Physical.Release (PMM, B, 1, S);
+   pragma Assert (S = Success and PMM.Available = 16);
+   Memory.Physical.Add_Region (PMM, 16#11000#, 16#4000#, S);
+   pragma Assert (S = Success);
+   Memory.Physical.Allocate (PMM, 17, 4096, Memory.Physical.Kernel, A, S);
+   pragma Assert (S = Out_Of_Memory and A = 0 and PMM.Available = 20);
+   Memory.Physical.Allocate (PMM, 16, 4096, Memory.Physical.Kernel, A, S);
+   pragma Assert (S = Success and A = 16#1000#);
+   Memory.Physical.Release (PMM, A, 16, S);
+   pragma Assert (S = Success and PMM.Available = 20);
+   PMM.Emergency_Reserve := 4;
+   Memory.Physical.Allocate (PMM, 16, Page_Size, Memory.Physical.Process, A, S);
+   pragma Assert (S = Success and PMM.Available = 4);
+   Memory.Physical.Allocate (PMM, 1, Page_Size, Memory.Physical.User_Metadata, B, S);
+   pragma Assert (S = Out_Of_Memory and B = 0 and PMM.Available = 4);
+   Memory.Physical.Allocate_Below (PMM, 1, Page_Size, 16#15000#, Memory.Physical.Page_Table, B, S);
+   pragma Assert (S = Out_Of_Memory and B = 0 and PMM.Available = 4);
+   Memory.Physical.Allocate (PMM, 4, Page_Size, Memory.Physical.Kernel, B, S);
+   pragma Assert (S = Success and PMM.Available = 0);
+   Memory.Physical.Release (PMM, B, 4, S);
+   pragma Assert (S = Success and PMM.Available = 4);
+   Memory.Physical.Release (PMM, A, 16, S);
+   pragma Assert (S = Success and PMM.Available = 20);
    Ada.Text_IO.Put_Line ("PASS physical regions, ownership, alignment, references, OOM");
 
+   declare
+      Backing : Bytes (1 .. 33 * 4096) with Alignment => 4096;
+      Base : constant U64 := Raw.Number (Backing'Address);
+   begin
+      Memory.Physical.Reset (PMM);
+      Memory.Physical.Add_Region (PMM, Base, 33 * Page_Size, S, In_Place => True);
+      pragma Assert (S = Success and PMM.Available = 32);
+      Memory.Physical.Add_Region (PMM, Base + 32 * Page_Size, Page_Size, S);
+      pragma Assert (S = Already_Exists);
+      Memory.Physical.Allocate (PMM, 32, Page_Size, Memory.Physical.Kernel, A, S);
+      pragma Assert (S = Success and A = Base and PMM.Available = 0);
+      Memory.Physical.Retain (PMM, Base + 8 * Page_Size, S);
+      pragma Assert (S = Success);
+      Memory.Physical.Release (PMM, Base, 32, S);
+      pragma Assert (S = Success and PMM.Available = 31);
+      Memory.Physical.Release (PMM, Base + 32 * Page_Size, 1, S);
+      pragma Assert (S = Invalid_Argument and PMM.Available = 31);
+      Memory.Physical.Release (PMM, Base + 8 * Page_Size, 1, S);
+      pragma Assert (S = Success and PMM.Available = 32);
+      Memory.Physical.Allocate (PMM, 32, Page_Size, Memory.Physical.Kernel, A, S);
+      pragma Assert (S = Success and A = Base);
+      Memory.Physical.Release (PMM, A, 32, S);
+      pragma Assert (S = Success and PMM.Available = 32);
+   end;
+   Ada.Text_IO.Put_Line ("PASS in-place physical metadata reservation and coalescing");
+
+   declare
+      Base : constant U64 := 16#10_0000#;
+      Entire, Small, Large : U64;
+   begin
+      Memory.Physical.Reset (PMM);
+      Memory.Physical.Add_Region (PMM, Base, 32 * Page_Size, S);
+      pragma Assert (S = Success);
+      Memory.Physical.Allocate (PMM, 32, Page_Size, Memory.Physical.Kernel, Entire, S);
+      pragma Assert (S = Success and Entire = Base);
+      Memory.Physical.Release (PMM, Base + Page_Size, 1, S);
+      pragma Assert (S = Success);
+      Memory.Physical.Release (PMM, Base + 7 * Page_Size, 4, S);
+      pragma Assert (S = Success);
+      Memory.Physical.Release (PMM, Base + 21 * Page_Size, 4, S);
+      pragma Assert (S = Success);
+      Memory.Physical.Allocate (PMM, 1, Page_Size, Memory.Physical.Process, Small, S);
+      pragma Assert (S = Success and Small = Base + Page_Size);
+      Memory.Physical.Allocate_Below (PMM, 3, 2 * Page_Size, Base + 11 * Page_Size,
+                                      Memory.Physical.DMA, Large, S);
+      pragma Assert (S = Success and Large = Base + 8 * Page_Size);
+      Memory.Physical.Release (PMM, Large, 3, S);
+      pragma Assert (S = Success and PMM.Available = 8);
+      Memory.Physical.Release (PMM, Base + 11 * Page_Size, 10, S);
+      pragma Assert (S = Success);
+      Memory.Physical.Allocate (PMM, 18, Page_Size, Memory.Physical.Kernel, Large, S);
+      pragma Assert (S = Success and Large = Base + 7 * Page_Size and PMM.Available = 0);
+      Memory.Physical.Release (PMM, Entire, 32, S);
+      pragma Assert (S = Success and PMM.Available = 32);
+   end;
+   Ada.Text_IO.Put_Line ("PASS physical size classes, bounded aligned DMA and cross-class coalescing");
+
+   Memory.Virtual.Map (Space, 16#2000#, 16#5000#, 4096,
+                       (True, False, True, True, False), S);
+   pragma Assert (S = Success and not Memory.Virtual.Check_User (Space, 16#1FFF#, 2));
    Memory.Virtual.Map (Space, 16#1000#, 16#4000#, 4096,
                        (True, True, False, True, False), S);
    pragma Assert (S = Success);
    pragma Assert (Memory.Virtual.Check_User (Space, 16#1000#, 4096, True));
-   pragma Assert (not Memory.Virtual.Check_User (Space, 16#1FFF#, 2));
    pragma Assert (not Memory.Virtual.Check_User (Space, U64'Last, 2));
-   Memory.Virtual.Map (Space, 16#2000#, 16#5000#, 4096,
-                       (True, False, True, True, False), S);
-   pragma Assert (S = Success);
+   Memory.Virtual.Map (Space, 16#2000#, 16#9000#, 4096,
+                       (True, True, False, True, False), S);
+   pragma Assert (S = Already_Exists);
    pragma Assert (Memory.Virtual.Check_User (Space, 16#1000#, 8192));
    pragma Assert (not Memory.Virtual.Check_User (Space, 16#1000#, 8192, True));
    Memory.Virtual.Map (Space, 16#3000#, 16#6000#, 4096,
@@ -81,6 +180,7 @@ begin
    pragma Assert (S = Invalid_Argument);
    Memory.Virtual.Unmap (Space, 16#1000#, 4096, S);
    pragma Assert (S = Success and not Memory.Virtual.Check_User (Space, 16#1000#, 1));
+   pragma Assert (Memory.Virtual.Check_User (Space, 16#2000#, 4096));
    Ada.Text_IO.Put_Line ("PASS address spaces, copy validation, W^X, unmap");
 
    SMP.Topology.Register_CPU (CPUs, 0, True, C, S);
@@ -144,6 +244,18 @@ begin
    pragma Assert (S = Invalid_Argument);
    IO.Handles.Duplicate (Handles, FS, H, (True, True), Old, S);
    pragma Assert (S = Permission_Denied);
+   --  Capability move (ADR-0002 M6): the right travels, the source dies.
+   IO.Handles.Pass (Handles, FS, H, Copy, S);
+   pragma Assert (S = Success and Copy /= H);
+   IO.Streams.Read (Handles, FS, H, Buffer, Count, S);
+   pragma Assert (S = Bad_Handle);
+   --  The moved right keeps its offset; rewind before reading again.
+   IO.Streams.Seek (Handles, FS, Copy, 0, IO.Streams.Beginning, Position, S);
+   pragma Assert (S = Success and Position = 0);
+   IO.Streams.Read (Handles, FS, Copy, Buffer, Count, S);
+   pragma Assert (S = Success and Count = 3 and
+                  Buffer (0 .. 2) = (65, 100, 97));
+   H := Copy;
    IO.Handles.Close_All (Handles, FS);
    VFS.Mounts.Mount_Tmpfs (FS, "/tmp", S);
    pragma Assert (S = Success);
@@ -176,19 +288,24 @@ begin
    Drivers.Registry.Register_Driver (Devices, Drivers.Serial, 0, 0, Driver, S);
    pragma Assert (S = Success);
    Drivers.Registry.Discover (Devices,
-      (Drivers.Discovered, Drivers.Serial, 0, 0, 16#1000#, 4096, 1, 0), Id, S);
+      (Drivers.Discovered, Drivers.Serial, 0, 0, 16#1000#, 4096, 1, 0, 0), Id, S);
    pragma Assert (S = Success);
    Drivers.Registry.Bind (Devices, Id, S);
    pragma Assert (S = Success and Devices.Devices (Id).Driver = Driver);
    Drivers.Lifecycle.Set_Running (Devices, Id, S);
    pragma Assert (S = Success);
    Drivers.Registry.Discover (Devices,
-      (Drivers.Discovered, Drivers.Serial, 0, 0, 16#1800#, 4096, 1, 0), Id, S);
+      (Drivers.Discovered, Drivers.Serial, 0, 0, 16#1800#, 4096, 1, 0, 0), Id, S);
    pragma Assert (S = Busy);
    Ada.Text_IO.Put_Line ("PASS driver matching, lifecycle, resource conflicts");
    Test_Drivers.Run;
    Test_Sync.Run;
    Test_Jobs.Run;
+   Test_Waits.Run;
+   Test_VMA.Run;
+   Test_Buddy.Run;
+   Test_EEVDF.Run;
+   Test_Domains.Run;
    Test_Copies.Run;
    Test_Heap.Run;
    Test_Process.Run;

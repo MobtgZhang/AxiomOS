@@ -36,6 +36,7 @@ python3 scripts/check-architecture.py
 alr -n build
 alr -n run
 scripts/test-storage.sh
+sh scripts/test-ext-transactions.sh
 if "$host_only"; then exit 0; fi
 scripts/build.sh "--arch=$arch"
 for target in $targets; do

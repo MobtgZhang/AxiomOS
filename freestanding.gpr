@@ -27,8 +27,14 @@ project Freestanding is
               ("-march=rv64imac_zicsr_zifencei", "-mabi=lp64",
                "-mcmodel=medany", "-mno-relax", "-fPIC");
          when "loongarch64" =>
-            for Default_Switches ("Ada") use Common &
-              ("-march=loongarch64", "-mabi=lp64d", "-fPIC");
+            case Kind is
+               when "kernel" =>
+                  for Default_Switches ("Ada") use Common &
+                    ("-march=loongarch64", "-mabi=lp64s", "-msimd=none", "-fPIC");
+               when others =>
+                  for Default_Switches ("Ada") use Common &
+                    ("-march=loongarch64", "-mabi=lp64d", "-msimd=none", "-fPIC");
+            end case;
          when others => null;
       end case;
    end Compiler;
