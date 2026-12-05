@@ -1,7 +1,7 @@
 with AxiomOS.Process.Table;
 with AxiomOS.IO.Handles;
 with AxiomOS.IO.Streams;
-with AxiomOS.Memory.Virtual;
+with AxiomOS.VFS.Mounts;
 with Ada.Unchecked_Conversion;
 package body AxiomOS.Syscall.Dispatch is
    use type U64, U8, AxiomOS.Process.Lifecycle;
@@ -16,6 +16,18 @@ package body AxiomOS.Syscall.Dispatch is
       Buffer : Bytes (0 .. 4095);
       Path : String (1 .. 127);
       Length : Natural;
+      procedure Read_Path is
+      begin
+         Reply.Error := Invalid_Argument;
+         if Args (1) = 0 or else Args (1) > U64 (Path'Length) then return; end if;
+         Length := Natural (Args (1));
+         Copy_In (Processes.Entries (I), Args (0), Buffer (0 .. Length - 1), Reply.Error);
+         if Reply.Error /= Success then return; end if;
+         for Index in 1 .. Length loop
+            if Buffer (Index - 1) = 0 then Reply.Error := Invalid_Argument; return; end if;
+            Path (Index) := Character'Val (Buffer (Index - 1));
+         end loop;
+      end Read_Path;
    begin
       Reply := (0, Bad_Handle);
       if I = 0 then return; end if;
@@ -31,10 +43,8 @@ package body AxiomOS.Syscall.Dispatch is
             if Args (2) > Buffer'Length then return; end if;
             if Args (2) = 0 then Reply.Error := Success; return; end if;
             Length := Natural (Args (2));
-            Reply.Error := Permission_Denied;
-            if not Memory.Virtual.Check_User
-              (Processes.Entries (I).Space, Args (1), Args (2), Number = 1)
-            then return; end if;
+            Prepare_Buffer (Processes.Entries (I), Args (1), Args (2), Number = 1, Reply.Error);
+            if Reply.Error /= Success then return; end if;
             if Number = 1 then
                -- Validate before consuming the stream. The BSP exclusively
                -- owns the current process and its mappings during dispatch.
@@ -53,17 +63,22 @@ package body AxiomOS.Syscall.Dispatch is
             if Reply.Error = Success then Reply.Value := U64 (Count); end if;
          when 3 =>
             Reply.Error := Invalid_Argument;
-            if Args (1) = 0 or else Args (1) > 127 or else Args (2) > 3 then return; end if;
-            Length := Natural (Args (1));
-            Copy_In (Processes.Entries (I), Args (0), Buffer (0 .. Length - 1), Reply.Error);
+            if Args (2) > 3 then return; end if;
+            Read_Path;
             if Reply.Error /= Success then return; end if;
-            for J in 1 .. Length loop
-               if Buffer (J - 1) = 0 then Reply.Error := Invalid_Argument; return; end if;
-               Path (J) := Character'Val (Buffer (J - 1));
-            end loop;
             IO.Handles.Open (Processes.Entries (I).Handles, Files, Path (1 .. Length),
               ((Args (2) and 1) /= 0, (Args (2) and 2) /= 0), H, Reply.Error);
             if Reply.Error = Success then Reply.Value := U64 (H); end if;
+         when 21 .. 23 =>
+            Reply.Error := Permission_Denied;
+            if not Processes.Entries (I).May_Edit_Files then return; end if;
+            Read_Path;
+            if Reply.Error /= Success then return; end if;
+            case Number is
+               when 21 => VFS.Mounts.Create_File (Files, Path (1 .. Length), Reply.Error);
+               when 22 => VFS.Mounts.Grow_File (Files, Path (1 .. Length), Args (2), Reply.Error);
+               when others => VFS.Mounts.Remove_File (Files, Path (1 .. Length), Reply.Error);
+            end case;
          when 4 =>
             IO.Handles.Close (Processes.Entries (I).Handles, Files, IO.Handle (Args (0)), Reply.Error);
          when 6 =>

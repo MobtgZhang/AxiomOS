@@ -5,6 +5,8 @@ generic
                            Address : U64; Buffer : out Bytes; Result : out Status);
    with procedure Copy_Out (Caller : AxiomOS.Process.Process_Record;
                             Address : U64; Buffer : Bytes; Result : out Status);
+   with procedure Prepare_Buffer (Caller : AxiomOS.Process.Process_Record; Address, Length : U64;
+                                  Write : Boolean; Result : out Status);
 package AxiomOS.Syscall.Dispatch is
    procedure Invoke (Processes : in out AxiomOS.Process.Manager;
                      Caller : AxiomOS.Process.PID;

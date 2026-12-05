@@ -21,13 +21,13 @@ package AxiomOS.Sync with Preelaborate is
    --  Ticket spinlock: Acquire hands out monotonically increasing tickets and
    --  busy-waits until the grant counter reaches the caller's ticket, so
    --  waiters enter in FIFO order instead of racing on one word.
-   type Spinlock is limited private;
+   type Spinlock is limited private with Preelaborable_Initialization;
    procedure Initialize (Lock : out Spinlock);
    procedure Acquire (Lock : in out Spinlock);
    procedure Release (Lock : in out Spinlock);
 
    --  Mutex: ownership-tracked lock. Holders are identified by a caller
-   --  chosen owner token (for example a CPU index); only the owner may
+   --  chosen nonzero 32-bit token (for example a CPU index plus one); only the owner may
    --  release. There is no blocking scheduler yet, so Acquire busy-waits;
    --  the Acquire/Try_Acquire/Release split keeps the future wait path
    --  replaceable without touching callers.
@@ -51,8 +51,7 @@ private
       Grant  : aliased U32 := 0 with Atomic;
    end record;
    type Mutex is limited record
-      State : aliased U32 := 0 with Atomic; -- 0 free, 1 held
-      Owner : U64 := No_Owner;              -- written only by the holder
+      Owner : aliased U32 := 0 with Atomic;
    end record;
    type Semaphore is limited record
       Count   : aliased U32 := 0 with Atomic;

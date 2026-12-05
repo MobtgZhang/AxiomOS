@@ -1,30 +1,202 @@
 with AxiomOS.Architecture;
 with AxiomOS.Drivers.Virtio_Block;
+with AxiomOS.Drivers.Virtio_Entropy;
 with AxiomOS.Boot.ELF;
 with AxiomOS.HAL.MMU;
 with AxiomOS.HAL.Context;
+with AxiomOS.HAL.Timer;
+with AxiomOS.HAL.Interrupts;
 with AxiomOS.HAL.CPU;
 with AxiomOS.HAL.Console;
 with AxiomOS.Kernel.State;
+with AxiomOS.Kernel.Devices;
+with AxiomOS.Kernel.Fibers;
+with AxiomOS.Kernel.Locks;
 with AxiomOS.Process.Table;
 with AxiomOS.Security.Copies;
 with AxiomOS.Memory.Spaces;
 with AxiomOS.HAL.Clock;
 with AxiomOS.Syscall.Dispatch;
+with AxiomOS.Scheduler.EEVDF;
 with AxiomOS.IO.Handles;
+with AxiomOS.Storage;
+with AxiomOS.Storage.Ext;
 with AxiomOS.Memory.Virtual;
 with AxiomOS.Memory.Physical;
 with AxiomOS.VFS.Tmpfs;
 with AxiomOS.VFS.Mounts;
 with AxiomOS.Raw;
+with AxiomOS.SMP.Work;
+with AxiomOS.Thread_Probe;
 package body AxiomOS.Kernel.Users is
-   use type U64, U32, Process.PID;
+   use type I64, U64, U32, U8, Process.PID, Process.Lifecycle, Scheduler.EEVDF.Entity_Id;
    type U64_Array is array (Natural range <>) of U64;
    Processes : Process.Manager;
-   Current : Process.PID;
    Kernel_Root : U64;
-   Faulted : Boolean;
-   Fault_Address : U64;
+   Guard : Locks.Spinlock renames State.Runtime_Guard;
+   package Block renames Drivers.Virtio_Block;
+   use type Block.Request_Ticket;
+   subtype Thread_Id is Natural range 0 .. Thread_Probe.Max_Threads;
+   subtype Mutex_Id is Natural range 0 .. 4;
+   type Wait_Queue is array (Positive range 1 .. Thread_Probe.Max_Threads) of Thread_Id;
+   type User_Mutex is record
+      Owner : Thread_Id := 0;
+      Waiting : Wait_Queue := (others => 0);
+      Count : Natural := 0;
+   end record;
+   type Thread_Lifecycle is (Unused, Pending, Runnable, Finished, Collected);
+   subtype CPU_Request is Natural range 0 .. SMP.Max_CPUs;
+   No_CPU : constant CPU_Request := CPU_Request'Last;
+   type IO_State is (Vacant, Preparing, Queued, In_Flight, Ready);
+   Max_IO_Length : constant := 4096;
+   type IO_Operation is (Open_File, Read_Data, Write_Data, Edit_Metadata, Load_Process);
+   type IO_Call is limited record
+      Phase : IO_State := Vacant;
+      Caller : Process.PID := Process.Kernel_PID;
+      Handle : IO.Handle := IO.Invalid_Handle;
+      Address, Length : U64 := 0;
+      Operation : IO_Operation := Read_Data;
+      Edit : VFS.Mounts.File_Edit;
+      Path : String (1 .. VFS.Max_Path);
+      Path_Length : Natural;
+      Permissions : IO.Rights;
+      IRQ_Completed : Boolean := False;
+      Source : Bytes (0 .. Max_IO_Length - 1);
+      Reply : Syscall.Return_Value;
+   end record;
+   package Fair renames Scheduler.EEVDF;
+   type Trap_Frame is new Bytes (1 .. HAL.Context.Max_User_Frame) with Alignment => 16;
+   type Thread;
+   type Thread_Access is access all Thread;
+   type Thread is limited record
+      Id : Process.PID := Process.Kernel_PID;
+      Entity : Fair.Entity_Id := Fair.No_Entity;
+      CPU : SMP.CPU_Index := 0;
+      Pending_Admission : Boolean := False;
+      Admission_Credit : U64 := 0;
+      Migrated_At : U64 := 0;
+      Argument : U64 := 0;
+      Waiting_Child : Process.PID := Process.Kernel_PID;
+      Stack : U64;
+      Owner : Thread_Id := 0;
+      Waiting_For : Mutex_Id := 0;
+      Joining : Thread_Id := 0;
+      Frame : Trap_Frame;
+      Extended : HAL.Context.Extended_Frame;
+      Interrupted, Saved : Boolean := False;
+      Retried_Fault_Page : U64 := U64'Last;
+      Retried_Fault_Access : HAL.Context.Data_Fault := HAL.Context.Other_Fault;
+      IO_Request : IO_Call;
+      IO_CPU : SMP.CPU_Index := 0;
+      Next_IO : Thread_Access := null;
+   end record;
+   type CPU_State is limited record
+      Local : aliased HAL.Context.Local_State;
+      Trap_Stack : U64;
+      Current : Process.PID := Process.Kernel_PID;
+      Faulted : Boolean;
+      Shared_Run, Thread_Exited : Boolean;
+      Resident_Run : Boolean := False;
+      Current_Thread : Thread_Id;
+      Wait_Mutex : Mutex_Id;
+      Wait_Thread : Thread_Id;
+      Wait_IO : Boolean;
+      Wait_Child : Process.PID := Process.Kernel_PID;
+      Yielding : Boolean := False;
+      Current_Task : Thread_Access := null;
+      Pending_Admissions : Natural := 0 with Atomic;
+      Assigned : Natural := 0;
+      Runnable_Count : Natural := 0;
+      Last_Balance : U64 := 0;
+      Ready_IO_Head : Thread_Access := null with Atomic;
+      Ready_IO_Tail : Thread_Access := null;
+      Move_To : CPU_Request := No_CPU;
+      Fault_Address, Active_Frame : U64;
+      Active_Root : U64 := 0 with Atomic;
+      Shootdown_Root : U64 := 0 with Atomic;
+      Shootdown_Count : U64 := 0 with Atomic;
+   end record;
+   CPUs : array (SMP.CPU_Index) of CPU_State;
+   type Thread_Array is array (Positive range <>) of aliased Thread;
+   Children : Thread_Array (1 .. Process.Max_Processes);
+   type Thread_Control is record
+      State : Thread_Lifecycle := Unused;
+      Context : Thread_Access := null;
+      Entry_Point : U64 := 0;
+      Code, Generation : U32 := 0;
+      Joiner, Join_Target : Thread_Id := 0;
+   end record;
+   type Thread_Controls is array (Thread_Id range 1 .. Thread_Id'Last) of Thread_Control;
+   type User_Mutexes is array (Mutex_Id range 1 .. Mutex_Id'Last) of User_Mutex;
+   type Thread_Group is limited record
+      Threads : Thread_Controls;
+      Workers : Thread_Array (1 .. Thread_Id'Last - 1);
+      Mutexes : User_Mutexes;
+      Limit, Live, CPU_Count : Natural := 0;
+      Resident : Boolean := False;
+      Main_Code : U32 := 0;
+      Parks, Joins, Migrations : Natural := 0;
+   end record;
+   Groups : array (Positive range 1 .. Process.Max_Processes) of Thread_Group;
+   pragma Compile_Time_Error (Fair.Max_Entities < Process.Max_Processes * Thread_Id'Last,
+                             "run queue cannot hold all user threads");
+   Stack_Size : constant U64 := Thread_Probe.Stack_Pages * Page_Size;
+   function Stack_Top (Index : Natural) return U64 is
+     (Thread_Probe.Stack_Region + U64 (Index + 1) * Thread_Probe.Stack_Stride);
+   type Transfer_Phase is (Fetching, Storing, Flushing);
+   IO_Stack_Pages : constant := 64;
+   IO_Stack : U64 := 0;
+   Scheduler_Frame, Worker_Frame : aliased U64;
+   subtype Ticket_Slot is Positive range 1 .. Block.Async_Depth;
+   type Worker_Tickets is array (Ticket_Slot) of Block.Request_Ticket;
+   type IO_Continuation is record
+      Tickets : Worker_Tickets := (others => Block.Invalid_Ticket);
+      Waiting : Ticket_Slot := Ticket_Slot'First;
+      Active, Abort_Requested : Boolean := False;
+      Read_Wakes, Read_Batches, Flush_Wakes : Natural := 0;
+      Write_Failed_On_IRQ : Boolean := False;
+   end record;
+   Worker : IO_Continuation;
+   Console_IO : IO_Call;
+   IO_Head : Thread_Access := null with Atomic;
+   IO_Tail, IO_Owner : Thread_Access := null;
+   IO_Progress : U64 := 0 with Atomic;
+   Open_Wakes, Read_Wakes, Read_Batches : Natural := 0;
+   Remote_Read_Resumes : Natural := 0;
+   Remote_Edit_Resumes : Natural := 0;
+   Remote_Edit_Unsupported : Boolean := False;
+   Local_Read_Resumes : Natural := 0;
+   Read_Peer_Ran, IO_Overlap : Boolean := False;
+   Saved_Info : Boot.Protocol.Boot_Info;
+   Serving_CPUs : Natural := 0;
+   Residents : Natural := 0 with Atomic;
+   Resident_Entry : Process.PID := Process.Kernel_PID;
+   Resident_Exit : U32 := U32'Last;
+   Resident_Remote_Completed : Boolean := False;
+   Resident_Free_Pages : Natural;
+   Resident_User_Dispatched, Resident_Fiber_Interleaved : Boolean := False;
+   type Balance_Phase is (Not_Started, Idle_Target, Busy_Target);
+   Balance_Probe : Balance_Phase := Not_Started;
+   Balance_Probe_Moved, Busy_Donation : Boolean := False;
+   Balance_Probe_Exits : Natural := 0;
+   Balance_Interval : constant U64 := 20_000;
+   function This_CPU return SMP.CPU_Index is (SMP.CPU_Index (HAL.Context.CPU_Index));
+   procedure Kick (CPU : SMP.CPU_Index) is
+      Sent : Boolean;
+      pragma Unreferenced (Sent);
+   begin
+      if CPU /= This_CPU then
+         HAL.CPU.Fence;
+         Sent := HAL.Interrupts.Send_Reschedule (U64 (CPU), State.CPUs.CPUs (CPU).Hardware_Id);
+      end if;
+   end Kick;
+
+   procedure Idle_Until_Interrupt is
+   begin
+      HAL.Timer.Arm;
+      HAL.Interrupts.Wait_For_Interrupt;
+      HAL.Timer.Stop;
+   end Idle_Until_Interrupt;
    Text_Start : aliased U8 with Import, External_Name => "__text_start";
    Text_End : aliased U8 with Import, External_Name => "__text_end";
    RO_Start : aliased U8 with Import, External_Name => "__ro_start";
@@ -33,63 +205,985 @@ package body AxiomOS.Kernel.Users is
    Data_End : aliased U8 with Import, External_Name => "__data_end";
 
    package User_Copy is new Security.Copies (Raw.Copy, Raw.Number);
+   function Quiesce (Root : U64) return Boolean;
+   procedure Load (Info : Boot.Protocol.Boot_Info; Path : String;
+                   Id : out Process.PID; Result : out Status; Shared_Threads : Natural := 0;
+                   May_Edit_Files : Boolean := False; Parent : Process.PID := Process.Kernel_PID;
+                   Transport : Storage.Device := (others => <>));
+   procedure Prepare_Buffer (Caller : Process.Process_Record; Address, Length : U64;
+                             Write : Boolean; Result : out Status) is
+   begin
+      if Length = 0 or else Memory.Virtual.Check_User (Caller.Space, Address, Length, Write, Resident => True) then
+         Result := Success;
+      elsif not Memory.Virtual.Check_User (Caller.Space, Address, Length, Write) then
+         Result := Permission_Denied;
+      elsif not Quiesce (Caller.Hardware_Root) then
+         Result := Timed_Out;
+      else
+         Memory.Spaces.Populate_With_Reclaim (State.Pages, Caller.Space, Caller.Hardware_Root,
+                                              Address, Length, Write, Result);
+      end if;
+   end Prepare_Buffer;
    procedure Copy_In (Caller : Process.Process_Record; Address : U64;
                        Buffer : out Bytes; Result : out Status) is
-   begin User_Copy.Read (Caller.Space, Address, Buffer, Result); end Copy_In;
+   begin
+      Prepare_Buffer (Caller, Address, U64 (Buffer'Length), False, Result);
+      if Result = Success then User_Copy.Read (Caller.Space, Address, Buffer, Result); end if;
+   end Copy_In;
    procedure Copy_Out (Caller : Process.Process_Record; Address : U64;
                         Buffer : Bytes; Result : out Status) is
-   begin User_Copy.Write (Caller.Space, Address, Buffer, Result); end Copy_Out;
-   package Dispatcher is new Syscall.Dispatch (Copy_In, Copy_Out);
+   begin
+      Prepare_Buffer (Caller, Address, U64 (Buffer'Length), True, Result);
+      if Result = Success then User_Copy.Write (Caller.Space, Address, Buffer, Result); end if;
+   end Copy_Out;
+   package Dispatcher is new Syscall.Dispatch (Copy_In, Copy_Out, Prepare_Buffer);
+
+   function Encode (Reply : Syscall.Return_Value) return U64 is
+     (if Reply.Error = Success then Reply.Value else 0 - U64 (Status'Pos (Reply.Error) + 1));
+
+   procedure Await_Chunk (Slot : Ticket_Slot; Operation : Transfer_Phase; LBA : U64;
+                          Buffer : in out Bytes; Result : out Status) is
+      Empty : Bytes (1 .. 0);
+      Signalled : Boolean;
+   begin
+      Worker.Waiting := Slot;
+      loop
+         HAL.Context.Switch_Kernel (Raw.Number (Worker_Frame'Address), Scheduler_Frame);
+         if Worker.Abort_Requested then Result := IO_Error; return; end if;
+         Signalled := Block.Request_Signalled (Worker.Tickets (Slot));
+         if Operation = Fetching then Block.Collect (Worker.Tickets (Slot), Buffer, Result);
+         else Block.Collect (Worker.Tickets (Slot), Empty, Result); end if;
+         exit when Result /= Would_Block;
+      end loop;
+      if Signalled then
+         if Result = Success then IO_Progress := IO_Progress + 1; end if;
+         if Operation = Fetching and then Result = Success then Worker.Read_Wakes := Worker.Read_Wakes + 1;
+         elsif Operation = Flushing and then Result = Success then Worker.Flush_Wakes := Worker.Flush_Wakes + 1;
+         elsif Operation = Storing and then Result = IO_Error then Worker.Write_Failed_On_IRQ := True;
+         end if;
+      end if;
+      if Result = Timed_Out then
+         HAL.Console.Put ("VFS block request timed out: operation=");
+         HAL.Console.Hex (U64 (Transfer_Phase'Pos (Operation)));
+         HAL.Console.Put (" sector="); HAL.Console.Hex (LBA); HAL.Console.Line ("");
+      end if;
+      Worker.Tickets (Slot) := Block.Invalid_Ticket;
+   end Await_Chunk;
+
+   procedure Transfer_Chunk (Operation : Transfer_Phase; LBA : U64;
+                             Buffer : in out Bytes; Result : out Status) is
+      Slot : constant Ticket_Slot := Ticket_Slot'First;
+      Ticket : Block.Request_Ticket renames Worker.Tickets (Slot);
+   begin
+      if Worker.Abort_Requested then Result := IO_Error; return; end if;
+      case Operation is
+         when Fetching => Block.Start_Read (LBA, Ticket, Result, Wake_Scheduler => True, Length => Buffer'Length);
+         when Storing => Block.Start_Write (LBA, Buffer, Ticket, Result, Wake_Scheduler => True);
+         when Flushing => Block.Start_Flush (Ticket, Result, Wake_Scheduler => True);
+      end case;
+      if Result = Success then Await_Chunk (Slot, Operation, LBA, Buffer, Result); end if;
+   end Transfer_Chunk;
+
+   procedure Read_Blocked (Offset : U64; Buffer : out Bytes; Result : out Status) is
+      Cursor : U64 := Offset;
+      Chunk : Bytes (0 .. Block.Max_Request_Bytes - 1);
+      Done, First, Count, Payload : Natural := 0;
+   begin
+      Buffer := (others => 0);
+      Result := Invalid_Argument;
+      if Offset > Block.Capacity or else U64 (Buffer'Length) > Block.Capacity - Offset then return; end if;
+      while Done < Buffer'Length loop
+         First := Natural (Cursor mod Block.Sector_Size);
+         Count := Natural'Min (Chunk'Length - First, Buffer'Length - Done);
+         Payload := (First + Count + Block.Sector_Size - 1) / Block.Sector_Size * Block.Sector_Size;
+         Transfer_Chunk (Fetching, Cursor / Block.Sector_Size, Chunk (0 .. Payload - 1), Result);
+         if Result /= Success then return; end if;
+         Buffer (Buffer'First + Done .. Buffer'First + Done + Count - 1) := Chunk (First .. First + Count - 1);
+         Done := Done + Count;
+         Cursor := Cursor + U64 (Count);
+      end loop;
+      Result := Success;
+   end Read_Blocked;
+
+   procedure Write_Blocked (Offset : U64; Buffer : Bytes; Result : out Status) is
+      Cursor : U64 := Offset;
+      Chunk : Bytes (0 .. Block.Max_Request_Bytes - 1);
+      Done, First, Count, Payload : Natural := 0;
+   begin
+      Result := Invalid_Argument;
+      if Offset > Block.Capacity or else U64 (Buffer'Length) > Block.Capacity - Offset then return; end if;
+      while Done < Buffer'Length loop
+         First := Natural (Cursor mod Block.Sector_Size);
+         if First = 0 and then Buffer'Length - Done >= Block.Sector_Size then
+            Count := Natural'Min (Chunk'Length, Buffer'Length - Done) / Block.Sector_Size * Block.Sector_Size;
+            Payload := Count;
+         else
+            Count := Natural'Min (Block.Sector_Size - First, Buffer'Length - Done);
+            Payload := Block.Sector_Size;
+            Transfer_Chunk (Fetching, Cursor / Block.Sector_Size, Chunk (0 .. Payload - 1), Result);
+            if Result /= Success then return; end if;
+         end if;
+         Chunk (First .. First + Count - 1) := Buffer (Buffer'First + Done .. Buffer'First + Done + Count - 1);
+         Transfer_Chunk (Storing, Cursor / Block.Sector_Size, Chunk (0 .. Payload - 1), Result);
+         if Result /= Success then return; end if;
+         Done := Done + Count;
+         Cursor := Cursor + U64 (Count);
+      end loop;
+      Result := Success;
+   end Write_Blocked;
+
+   procedure Flush_Blocked (Result : out Status) is
+      Empty : Bytes (1 .. 0);
+   begin
+      Transfer_Chunk (Flushing, 0, Empty, Result);
+   end Flush_Blocked;
+
+   function Backend return Storage.Device is
+     ((Read => Block.Read'Access, Write => Block.Write'Access, Flush => Block.Flush'Access, others => <>));
+   function Transport return Storage.Device is
+     ((Read => Read_Blocked'Access, Write => Write_Blocked'Access, Flush => Flush_Blocked'Access, others => <>));
+
+   procedure Read_Regular (Node : VFS.Node_Id; Offset : U64; Buffer : out Bytes;
+                           Count : out Natural; Result : out Status) is
+      Plan : Storage.Ext.Transfer_Plan;
+      type Read_Piece is record
+         LBA : U64;
+         First, Payload, Destination, Length : Natural;
+      end record;
+      Batch : array (Ticket_Slot) of Read_Piece;
+      Chunk : Bytes (0 .. Block.Max_Request_Bytes - 1);
+      Pending, Planned : Natural := 0;
+
+      procedure Finish_Batch is
+         Before : constant Natural := Worker.Read_Wakes;
+         Status_Of_Read : Status;
+      begin
+         for Slot in Ticket_Slot'First .. Pending loop
+            declare Piece : Read_Piece renames Batch (Slot);
+            begin
+               Await_Chunk (Slot, Fetching, Piece.LBA, Chunk (0 .. Piece.Payload - 1), Status_Of_Read);
+               if Worker.Abort_Requested then Result := IO_Error; return; end if;
+               if Result = Success then Result := Status_Of_Read; end if;
+               if Result = Success then
+                  Buffer (Piece.Destination .. Piece.Destination + Piece.Length - 1) :=
+                    Chunk (Piece.First .. Piece.First + Piece.Length - 1);
+               end if;
+            end;
+         end loop;
+         if Result = Success and then Pending = Batch'Length and then Worker.Read_Wakes - Before = Pending then
+            Worker.Read_Batches := Worker.Read_Batches + 1;
+         end if;
+         Pending := 0;
+      end Finish_Batch;
+   begin
+      Buffer := (others => 0);
+      Count := 0;
+      VFS.Mounts.Plan_EXT_Read (State.Files, Node, Offset, Buffer'Length, Block.Read'Access,
+                              Read_Blocked'Access, Plan, Result);
+      if Result = Unsupported and then not Worker.Abort_Requested then
+         VFS.Mounts.Read (State.Files, Node, Offset, Buffer, Count, Result, Transport);
+         return;
+      end if;
+      if Result /= Success then return; end if;
+      for Index in 1 .. Plan.Count loop
+         declare Span : Storage.Ext.Transfer_Span renames Plan.Spans (Index);
+         begin
+            if not Span.Hole then
+               declare
+                  Slot : constant Ticket_Slot := Pending + 1;
+                  First : constant Natural := Natural (Span.Disk_Offset mod Block.Sector_Size);
+                  Payload : constant Natural := (First + Span.Length + Block.Sector_Size - 1) /
+                    Block.Sector_Size * Block.Sector_Size;
+                  LBA : constant U64 := Span.Disk_Offset / Block.Sector_Size;
+               begin
+                  Block.Start_Read (LBA, Worker.Tickets (Slot), Result, Wake_Scheduler => True, Length => Payload);
+                  if Result /= Success then exit; end if;
+                  Batch (Slot) := (LBA, First, Payload, Buffer'First + Planned, Span.Length);
+                  Pending := Pending + 1;
+               end;
+            end if;
+            Planned := Planned + Span.Length;
+            if Pending = Batch'Length then Finish_Batch; end if;
+            if Result /= Success then exit; end if;
+         end;
+      end loop;
+      if Pending /= 0 and then not Worker.Abort_Requested then Finish_Batch; end if;
+      if Result = Success then Count := Planned; end if;
+   end Read_Regular;
+
+   procedure Run_Call (Request : in out IO_Call) is
+      Slot, Index, Count : Natural;
+      Handle : IO.Handle;
+      Buffer : Bytes (0 .. Max_IO_Length - 1);
+   begin
+      Request.Reply := (0, Corrupt);
+      if Request.Operation = Edit_Metadata then
+         VFS.Mounts.Edit_File (State.Files, Request.Path (1 .. Request.Path_Length), Request.Edit,
+           Request.Length, Request.Reply.Error, Backend, Transport);
+         return;
+      end if;
+      Slot := Process.Table.Resolve (Processes, Request.Caller);
+      if Slot = 0 then return; end if;
+      declare
+         Caller : Process.Process_Record renames Processes.Entries (Slot);
+      begin
+         if Request.Operation = Load_Process then
+            declare
+               Child : Process.PID;
+            begin
+               Load (Saved_Info, Request.Path (1 .. Request.Path_Length), Child, Request.Reply.Error,
+                     Parent => Request.Caller, Transport => Transport);
+               Request.Reply.Value := U64 (Child);
+            end;
+            return;
+         end if;
+         if Request.Operation = Open_File then
+            IO.Handles.Open (Caller.Handles, State.Files, Request.Path (1 .. Request.Path_Length), Request.Permissions,
+              Handle, Request.Reply.Error, Block.Read'Access, Read_Blocked'Access);
+            if Request.Reply.Error = Success then Request.Reply.Value := U64 (Handle); end if;
+            return;
+         end if;
+         Index := IO.Handles.Resolve (Caller.Handles, Request.Handle);
+         if Index = 0 or else not Caller.Handles.Entries (Index).IO_Pending then return; end if;
+         declare
+            Entry_State : IO.Handle_Entry renames Caller.Handles.Entries (Index);
+         begin
+            if Request.Operation = Write_Data then
+               VFS.Mounts.Write (State.Files, Entry_State.Node, Entry_State.Offset,
+                 Request.Source (0 .. Natural (Request.Length) - 1), Count, Request.Reply.Error, Transport);
+            else
+               Read_Regular (Entry_State.Node, Entry_State.Offset, Buffer (0 .. Natural (Request.Length) - 1),
+                             Count, Request.Reply.Error);
+               if Request.Reply.Error = Success then
+                  if not Memory.Virtual.Check_User (Caller.Space, Request.Address, Request.Length, True) then
+                     Request.Reply.Error := Permission_Denied;
+                  elsif Count > 0 then
+                     Copy_Out (Caller, Request.Address, Buffer (0 .. Count - 1), Request.Reply.Error);
+                  end if;
+               end if;
+            end if;
+            if Request.Reply.Error = Success then
+               Request.Reply.Value := U64 (Count);
+               Entry_State.Offset := Entry_State.Offset + Request.Reply.Value;
+            end if;
+            Entry_State.IO_Pending := False;
+         end;
+      end;
+   end Run_Call;
+
+   procedure Run_IO with No_Return;
+   procedure Run_IO is
+   begin
+      if IO_Owner = null then Run_Call (Console_IO);
+      else Run_Call (IO_Owner.IO_Request); end if;
+      Worker.Active := False;
+      HAL.Context.Switch_Kernel (Raw.Number (Worker_Frame'Address), Scheduler_Frame);
+      HAL.Console.Panic ("resumed finished VFS continuation");
+   end Run_IO;
+
+   procedure Start_IO is
+   begin
+      Worker := (Active => True, others => <>);
+      HAL.Context.Start_Kernel (Raw.Number (Scheduler_Frame'Address), IO_Stack, Raw.Number (Run_IO'Address));
+   end Start_IO;
+
+   procedure Continue_IO is
+   begin
+      HAL.Context.Switch_Kernel (Raw.Number (Scheduler_Frame'Address), Worker_Frame);
+   end Continue_IO;
+
+   function IO_Ready return Boolean is
+     (Block.Request_Signalled (Worker.Tickets (Worker.Waiting)) or else
+      Block.Request_Timed_Out (Worker.Tickets (Worker.Waiting)));
+
+   procedure Edit_File (Action : VFS.Mounts.File_Edit; Path : String;
+                        New_Length : U64; Result : out Status) is
+   begin
+      if IO_Stack = 0 or else not Block.Can_Park_IO then
+         VFS.Mounts.Edit_File (State.Files, Path, Action, New_Length, Result);
+         return;
+      end if;
+      Result := Invalid_Argument;
+      if Path'Length not in 1 .. VFS.Max_Path then return; end if;
+      Result := Busy;
+      if IO_Owner /= null or else IO_Head /= null or else Worker.Active then return; end if;
+      Console_IO.Edit := Action;
+      Console_IO.Path_Length := Path'Length;
+      Console_IO.Path (1 .. Path'Length) := Path;
+      Console_IO.Length := New_Length;
+      Console_IO.Operation := Edit_Metadata;
+      Start_IO;
+      while Worker.Active loop
+         if not IO_Ready then Idle_Until_Interrupt; end if;
+         if IO_Ready then Continue_IO; end if;
+      end loop;
+      Result := Console_IO.Reply.Error;
+      if Result = IO_Error and then Worker.Write_Failed_On_IRQ and then State.Files.Root_Volume.Write_Fault then
+         HAL.Console.Line ("AXIOM:EXT:IRQ-FAULT:PASS");
+      end if;
+   end Edit_File;
+
+   procedure Prepare_IO (Local : in out CPU_State; Operation : IO_Operation; Reply : out Syscall.Return_Value) is
+      Request : IO_Call renames Local.Current_Task.IO_Request;
+   begin
+      Request.Caller := Local.Current;
+      Request.Operation := Operation;
+      Request.IRQ_Completed := False;
+      Request.Reply := (0, Success);
+      Request.Phase := Preparing;
+      Local.Wait_IO := True;
+      Reply := (0, Would_Block);
+   end Prepare_IO;
+
+   procedure Begin_IO (Local : in out CPU_State; Caller : in out Process.Process_Record;
+                       Handle, Address, Length : U64; Writing : Boolean;
+                       Reply : out Syscall.Return_Value; Handled : out Boolean) is
+      Index : constant Natural := IO.Handles.Resolve (Caller.Handles, IO.Handle (Handle));
+   begin
+      Reply := (0, Unsupported);
+      Handled := Index /= 0 and then
+        VFS.Mounts.Uses_Device (State.Files, Caller.Handles.Entries (Index).Node, Block.Read'Access);
+      if not Handled then return; end if;
+      Reply.Error := Invalid_Argument;
+      if Length > Max_IO_Length then return; end if;
+      if Length = 0 then Reply.Error := Success; return; end if;
+      Reply.Error := Permission_Denied;
+      if not Memory.Virtual.Check_User (Caller.Space, Address, Length, not Writing) then return; end if;
+      declare
+         Entry_State : IO.Handle_Entry renames Caller.Handles.Entries (Index);
+         Request : IO_Call renames Local.Current_Task.IO_Request;
+      begin
+         Reply.Error := Permission_Denied;
+         if not (if Writing then Entry_State.Permissions.Write else Entry_State.Permissions.Read) then return; end if;
+         Reply.Error := Busy;
+         if Entry_State.IO_Pending or else Request.Phase /= Vacant then return; end if;
+         if Writing then
+            Copy_In (Caller, Address, Request.Source (0 .. Natural (Length) - 1), Reply.Error);
+         else
+            Prepare_Buffer (Caller, Address, Length, True, Reply.Error);
+         end if;
+         if Reply.Error /= Success then return; end if;
+         Request.Handle := IO.Handle (Handle);
+         Request.Address := Address;
+         Request.Length := Length;
+         Entry_State.IO_Pending := True;
+         Prepare_IO (Local, (if Writing then Write_Data else Read_Data), Reply);
+      end;
+   end Begin_IO;
+
+   procedure Read_IO_Path (Caller : Process.Process_Record; Address, Path_Length : U64;
+                           Path : out String; Length : out Natural; Result : out Status) is
+      Buffer : Bytes (1 .. VFS.Max_Path);
+   begin
+      Length := 0;
+      Result := Invalid_Argument;
+      if Path_Length not in 1 .. U64 (Natural'Min (Buffer'Length, Path'Length)) then return; end if;
+      Length := Natural (Path_Length);
+      Copy_In (Caller, Address, Buffer (1 .. Length), Result);
+      if Result /= Success then return; end if;
+      for Index in 1 .. Length loop
+         if Buffer (Index) = 0 then Result := Invalid_Argument; return; end if;
+         Path (Path'First + Index - 1) := Character'Val (Buffer (Index));
+      end loop;
+   end Read_IO_Path;
+
+   function Editing return Boolean is
+     (Worker.Active and then IO_Owner /= null and then IO_Owner.IO_Request.Operation = Edit_Metadata);
+
+   procedure Begin_Open (Local : in out CPU_State; Caller : in out Process.Process_Record;
+                         Address, Path_Length, Mode : U64; Reply : out Syscall.Return_Value) is
+      Request : IO_Call renames Local.Current_Task.IO_Request;
+      Handle : IO.Handle;
+      Path : String (1 .. VFS.Max_Path);
+      Length : Natural;
+      Permissions : constant IO.Rights := ((Mode and 1) /= 0, (Mode and 2) /= 0);
+   begin
+      Reply := (0, Invalid_Argument);
+      if Mode not in 1 .. 3 then return; end if;
+      Read_IO_Path (Caller, Address, Path_Length, Path, Length, Reply.Error);
+      if Reply.Error /= Success then return; end if;
+      if not Editing then
+         IO.Handles.Open (Caller.Handles, State.Files, Path (1 .. Length), Permissions,
+           Handle, Reply.Error, Block.Read'Access);
+         if Reply.Error = Success then Reply.Value := U64 (Handle); end if;
+         if Reply.Error /= Would_Block then return; end if;
+      end if;
+      Reply.Error := Busy;
+      if Request.Phase /= Vacant then return; end if;
+      Request.Path (1 .. Length) := Path (1 .. Length);
+      Request.Path_Length := Length;
+      Request.Permissions := Permissions;
+      Prepare_IO (Local, Open_File, Reply);
+   end Begin_Open;
+
+   procedure Begin_Spawn (Local : in out CPU_State; Caller : Process.Process_Record;
+                          Address, Path_Length, Argument : U64; Reply : out Syscall.Return_Value) is
+      Request : IO_Call renames Local.Current_Task.IO_Request;
+   begin
+      Reply := (0, Unsupported);
+      if (Local.Shared_Run and then not Local.Resident_Run) or else IO_Stack = 0 then return; end if;
+      Reply.Error := Busy;
+      if Request.Phase /= Vacant then return; end if;
+      Read_IO_Path (Caller, Address, Path_Length, Request.Path, Request.Path_Length, Reply.Error);
+      if Reply.Error /= Success then return; end if;
+      Request.Address := Argument;
+      Prepare_IO (Local, Load_Process, Reply);
+   end Begin_Spawn;
+
+   procedure Send_Message (Caller : Process.PID; Peer, Address, Length : U64;
+                           Reply : out Syscall.Return_Value) is
+      From : constant Natural := Process.Table.Resolve (Processes, Caller);
+      Recipient : constant Process.PID := (if Peer = 0 then Processes.Entries (From).Parent else Process.PID (Peer));
+      Target : constant Natural := Process.Table.Resolve (Processes, Recipient);
+   begin
+      Reply := (0, Invalid_Argument);
+      if Length not in 1 .. Process.Max_Message then return; end if;
+      Reply.Error := Bad_Handle;
+      if Target = 0 or else Processes.Entries (Target).State = Process.Zombie then return; end if;
+      Reply.Error := Permission_Denied;
+      if Processes.Entries (From).Parent /= Recipient and then Processes.Entries (Target).Parent /= Caller then
+         return;
+      end if;
+      declare
+         Inbox : Process.Mailbox renames Processes.Entries (Target).Inbox;
+         Payload : Bytes (1 .. Natural (Length));
+      begin
+         Reply.Error := Would_Block;
+         if Inbox.Length /= 0 then return; end if;
+         Copy_In (Processes.Entries (From), Address, Payload, Reply.Error);
+         if Reply.Error /= Success then return; end if;
+         Inbox.Payload (Payload'Range) := Payload;
+         Inbox.Sender := Caller;
+         Inbox.Length := Payload'Length;
+         Reply.Value := Length;
+      end;
+   end Send_Message;
+
+   procedure Receive_Message (Caller : in out Process.Process_Record; Address, Capacity : U64;
+                              Reply : out Syscall.Return_Value) is
+      Inbox : Process.Mailbox renames Caller.Inbox;
+      Header_Length : constant := 8;
+      Buffer : Bytes (1 .. Header_Length + Inbox.Length);
+      Sender : U64 := U64 (Inbox.Sender);
+   begin
+      Reply := (0, Would_Block);
+      if Inbox.Length = 0 then return; end if;
+      Reply.Error := Invalid_Argument;
+      if Capacity < U64 (Buffer'Length) then return; end if;
+      for Index in 1 .. Header_Length loop
+         Buffer (Index) := U8 (Sender and 255);
+         Sender := Sender / 256;
+      end loop;
+      Buffer (Header_Length + 1 .. Buffer'Last) := Inbox.Payload (1 .. Inbox.Length);
+      Copy_Out (Caller, Address, Buffer, Reply.Error);
+      if Reply.Error = Success then
+         Inbox := (others => <>);
+         Reply.Value := U64 (Buffer'Length);
+      end if;
+   end Receive_Message;
+
+   procedure Begin_Edit (Local : in out CPU_State; Caller : Process.Process_Record;
+                         Number, Address, Path_Length, New_Length : U64; Reply : out Syscall.Return_Value) is
+      Request : IO_Call renames Local.Current_Task.IO_Request;
+   begin
+      Reply := (0, Permission_Denied);
+      if not Caller.May_Edit_Files then return; end if;
+      Reply.Error := Busy;
+      if Request.Phase /= Vacant then return; end if;
+      Read_IO_Path (Caller, Address, Path_Length, Request.Path, Request.Path_Length, Reply.Error);
+      if Reply.Error /= Success then return; end if;
+      Request.Edit := (case Number is when 21 => VFS.Mounts.Create,
+                                      when 22 => VFS.Mounts.Grow, when others => VFS.Mounts.Remove);
+      Request.Handle := IO.Invalid_Handle;
+      Request.Length := New_Length;
+      Prepare_IO (Local, Edit_Metadata, Reply);
+   end Begin_Edit;
+
+   procedure Leave_Root (Local : in out CPU_State) is
+   begin
+      HAL.MMU.Activate (Kernel_Root);
+      HAL.CPU.Fence;
+      Local.Active_Root := 0;
+   end Leave_Root;
+
+   function Quiesce (Root : U64) return Boolean is
+      Start : constant U64 := HAL.Clock.Now;
+      procedure Clear_Requests is
+      begin
+         for Peer of CPUs loop Peer.Shootdown_Root := 0; end loop;
+      end Clear_Requests;
+   begin
+      HAL.CPU.Fence;
+      for CPU in CPUs'Range loop
+         while CPUs (CPU).Active_Root = Root loop
+            CPUs (CPU).Shootdown_Root := Root;
+            HAL.CPU.Fence;
+            exit when HAL.Interrupts.Send_Shootdown (U64 (CPU), State.CPUs.CPUs (CPU).Hardware_Id);
+            if HAL.Clock.Now - Start >= 5_000_000 then Clear_Requests; return False; end if;
+            HAL.CPU.Pause;
+         end loop;
+      end loop;
+      for Peer of CPUs loop
+         while Peer.Active_Root = Root loop
+            if HAL.Clock.Now - Start >= 5_000_000 then Clear_Requests; return False; end if;
+            HAL.CPU.Pause;
+         end loop;
+      end loop;
+      HAL.CPU.Fence;
+      Clear_Requests;
+      return True;
+   end Quiesce;
+
+   function Least_Loaded (CPU : SMP.CPU_Index) return SMP.CPU_Index is
+      Destination : SMP.CPU_Index := CPU;
+   begin
+      for Peer in 0 .. Serving_CPUs - 1 loop
+         if CPUs (Peer).Assigned < CPUs (Destination).Assigned then Destination := Peer; end if;
+      end loop;
+      return Destination;
+   end Least_Loaded;
+
+   procedure Reset_Context (Task_State : in out Thread; Id : Process.PID; CPU : SMP.CPU_Index;
+                            Owner : Thread_Id; Argument : U64) is
+   begin
+      Task_State.Id := Id;
+      Task_State.CPU := CPU;
+      Task_State.Owner := Owner;
+      Task_State.Argument := Argument;
+      Task_State.Entity := Fair.No_Entity;
+      Task_State.Pending_Admission := False;
+      Task_State.Admission_Credit := 0;
+      Task_State.Migrated_At := 0;
+      Task_State.Waiting_Child := Process.Kernel_PID;
+      Task_State.Waiting_For := 0;
+      Task_State.Joining := 0;
+      Task_State.Saved := False;
+      Task_State.Interrupted := False;
+      Task_State.Retried_Fault_Page := U64'Last;
+      Raw.Zero (Raw.Number (Task_State.Extended'Address), U64 (HAL.Context.Extended_Frame'Length));
+      HAL.Context.Initialize_Extended (Raw.Number (Task_State.Extended'Address));
+   end Reset_Context;
+
+   procedure Grant_Next (Group : in out Thread_Group; Index : Mutex_Id) is
+      Mutex : User_Mutex renames Group.Mutexes (Index);
+   begin
+      if Mutex.Count = 0 then Mutex.Owner := 0; return; end if;
+      Mutex.Owner := Mutex.Waiting (1);
+      Mutex.Count := Mutex.Count - 1;
+      for Index in 1 .. Mutex.Count loop
+         Mutex.Waiting (Index) := Mutex.Waiting (Index + 1);
+      end loop;
+      Mutex.Waiting (Mutex.Count + 1) := 0;
+      Kick (Group.Threads (Mutex.Owner).Context.CPU);
+   end Grant_Next;
+
+   procedure Release_Owned (Group : in out Thread_Group; Owner : Thread_Id) is
+   begin
+      for Index in Group.Mutexes'Range loop
+         if Group.Mutexes (Index).Owner = Owner then Grant_Next (Group, Index); end if;
+      end loop;
+   end Release_Owned;
+
+   procedure Use_Mutex (Group : in out Thread_Group; Local : in out CPU_State;
+                        Index : Mutex_Id; Acquire : Boolean; Result : out Status) is
+      Mutex : User_Mutex renames Group.Mutexes (Index);
+   begin
+      Result := Success;
+      if not Acquire then
+         if Mutex.Owner = Local.Current_Thread then Grant_Next (Group, Index);
+         else Result := Permission_Denied; end if;
+      elsif Mutex.Owner = 0 then Mutex.Owner := Local.Current_Thread;
+      elsif Mutex.Owner = Local.Current_Thread then Result := Invalid_Argument;
+      elsif Mutex.Count = Mutex.Waiting'Length then Result := No_Space;
+      else
+         Mutex.Count := Mutex.Count + 1;
+         Mutex.Waiting (Mutex.Count) := Local.Current_Thread;
+         Local.Wait_Mutex := Index;
+         Group.Parks := Group.Parks + 1;
+         Result := Would_Block;
+      end if;
+   end Use_Mutex;
+
+   procedure Create_Thread (Slot : Positive; Process_Id : Process.PID;
+                            Root, Entry_Point, Argument : U64; Reply : out Syscall.Return_Value) is
+      Group : Thread_Group renames Groups (Slot);
+      Physical : U64;
+      Rights : Memory.Virtual.Permissions;
+   begin
+      Reply := (0, Permission_Denied);
+      if not Memory.Virtual.Valid_Range (Entry_Point, 1, True) or else
+        (Entry_Point >= Memory.Spaces.User_First and then Group.Resident) then
+         return;
+      end if;
+      HAL.MMU.Query_Page (Root, Entry_Point, Physical, Rights, Reply.Error);
+      if Reply.Error /= Success or else not Rights.User or else not Rights.Executable then
+         Reply := (0, Permission_Denied);
+         return;
+      end if;
+      for Id in 2 .. Group.Limit loop
+         declare
+            Control : Thread_Control renames Group.Threads (Id);
+            Context : constant Thread_Access := Group.Workers (Id - 1)'Access;
+            Destination : SMP.CPU_Index := (Id - 1) / 2;
+            Generation : U32 := Control.Generation;
+         begin
+            if Control.State = Unused or else
+              (Group.Resident and then Control.State = Collected and then Generation /= U32'Last)
+            then
+               if Group.Resident then
+                  if not Quiesce (Root) then Reply := (0, Timed_Out); return; end if;
+                  Memory.Spaces.Allocate_Stack (State.Pages, Processes.Entries (Slot).Space, Root,
+                                               Stack_Top (Id - 1) - Stack_Size, Stack_Size, Reply.Error);
+                  if Reply.Error /= Success then return; end if;
+                  Destination := Least_Loaded (This_CPU);
+                  CPUs (Destination).Assigned := CPUs (Destination).Assigned + 1;
+                  if Control.State = Collected then Generation := Generation + 1; end if;
+               end if;
+               Reset_Context (Context.all, Process_Id, Destination, Id, Argument);
+               Context.Stack := Stack_Top (Id - 1);
+               Control := (State => (if Group.Resident then Runnable else Pending), Context => Context, Entry_Point => Entry_Point,
+                           Generation => Generation, others => <>);
+               if Group.Resident then
+                  Context.Pending_Admission := True;
+                  CPUs (Destination).Pending_Admissions := CPUs (Destination).Pending_Admissions + 1;
+               end if;
+               Group.Live := Group.Live + 1;
+               Kick (Destination);
+               Reply := (U64 (Generation) * 256 + U64 (Id), Success);
+               return;
+            end if;
+         end;
+      end loop;
+      Reply := (0, No_Space);
+   end Create_Thread;
+
+   procedure Join_Thread (Group : in out Thread_Group; Local : in out CPU_State;
+                         Handle : U64; Reply : out Syscall.Return_Value) is
+      Index : constant Natural := Natural (Handle mod 256);
+      Peer : Thread_Id;
+   begin
+      Reply := (0, Invalid_Argument);
+      if Index = 0 or else Index > Group.Limit then return; end if;
+      Peer := Index;
+      declare Target : Thread_Control renames Group.Threads (Index);
+      begin
+      if Target.State in Unused | Collected or else U64 (Target.Generation) /= Handle / 256 then
+         Reply := (0, Not_Found);
+      elsif Target.Joiner /= 0 then Reply := (0, Busy);
+      else
+         while Peer /= 0 loop
+            if Peer = Local.Current_Thread then Reply := (0, Invalid_Argument); return; end if;
+            Peer := Group.Threads (Peer).Join_Target;
+         end loop;
+         if Target.State = Finished then
+            Reply := (U64 (Target.Code), Success);
+            Target.State := Collected;
+         else
+            Target.Joiner := Local.Current_Thread;
+            Group.Threads (Local.Current_Thread).Join_Target := Index;
+            Local.Wait_Thread := Index;
+            Group.Joins := Group.Joins + 1;
+            Reply := (0, Would_Block);
+         end if;
+      end if;
+      end;
+   end Join_Thread;
+
+   procedure Start_Group (Slot : Positive; Local : in out CPU_State) is
+      Group : Thread_Group renames Groups (Slot);
+   begin
+      Group.Threads := (others => (others => <>));
+      Group.Mutexes := (others => (others => <>));
+      Group.Main_Code := 0;
+      Group.Parks := 0;
+      Group.Joins := 0;
+      Group.Migrations := 0;
+      Group.CPU_Count := Serving_CPUs;
+      Group.Limit := Serving_CPUs * 2;
+      Group.Live := 1;
+      Group.Resident := True;
+      Group.Threads (1) := (State => Runnable, Context => Local.Current_Task,
+                           Entry_Point => Processes.Entries (Slot).Entry_Point, others => <>);
+      Local.Current_Task.Stack := Processes.Entries (Slot).Stack_Top;
+      Local.Current_Task.Owner := 1;
+      Local.Current_Thread := 1;
+      Local.Shared_Run := True;
+   end Start_Group;
 
    function Dispatch (Number, A0, A1, A2 : U64) return U64
      with Export, Convention => C, External_Name => "axiom_user_dispatch";
    function Dispatch (Number, A0, A1, A2 : U64) return U64 is
       Reply : Syscall.Return_Value;
-      Index : constant Natural := Process.Table.Resolve (Processes, Current);
+      Local : CPU_State renames CPUs (This_CPU);
+      Current : constant Process.PID := Local.Current;
+      Index : Natural;
+      Root : constant U64 := Local.Active_Root;
       Rights : Memory.Virtual.Permissions;
+      Handled : Boolean;
    begin
       Reply := (0, Invalid_Argument);
-      if Index = 0 then return 0 - U64 (Status'Pos (Bad_Handle) + 1); end if;
+      Leave_Root (Local);
+      Locks.Acquire (Guard);
+      Index := Process.Table.Resolve (Processes, Current);
+      if Index = 0 or else Root = 0 or else Local.Current_Task = null then
+         HAL.Console.Panic ("invalid syscall context");
+      end if;
+      Local.Current_Task.Retried_Fault_Page := U64'Last;
+      if Local.Shared_Run and then Number = 0 then
+         Local.Thread_Exited := True;
+         Release_Owned (Groups (Index), Local.Current_Thread);
+         Locks.Release (Guard);
+         HAL.Context.Leave_User (A0 mod 2 ** 32);
+      end if;
       case Number is
-         when 7 | 13 =>
-            if A2 > 7 or else (A2 and 1) = 0 then return 0 - U64 (Status'Pos (Invalid_Argument) + 1); end if;
-            Rights := (True, (A2 and 2) /= 0, (A2 and 4) /= 0, True, False);
-            if Number = 7 then
-               Memory.Spaces.Allocate (State.Pages, Processes.Entries (Index).Space,
-                 Processes.Entries (Index).Hardware_Root, A0, A1, Rights, Reply.Error);
-               Reply.Value := A0;
+         when 1 | 2 =>
+            Handled := False;
+            if IO_Stack /= 0 then
+               Begin_IO (Local, Processes.Entries (Index), A0, A1, A2, Number = 2, Reply, Handled);
+            end if;
+            if not Handled then
+               declare
+                  Handle_Index : constant Natural := IO.Handles.Resolve (Processes.Entries (Index).Handles, IO.Handle (A0));
+               begin
+                  if Worker.Active and then Handle_Index /= 0 and then VFS.Mounts.Uses_Device
+                    (State.Files, Processes.Entries (Index).Handles.Entries (Handle_Index).Node, Block.Read'Access) then
+                     Reply.Error := Busy;
+                  else
+                     Dispatcher.Invoke (Processes, Current, State.Files, Number,
+                                        (A0, A1, A2, others => 0), Reply);
+                  end if;
+               end;
+            end if;
+         when 3 =>
+            if IO_Stack /= 0 then
+               Begin_Open (Local, Processes.Entries (Index), A0, A1, A2, Reply);
+            elsif Worker.Active then Reply.Error := Busy;
+            else Dispatcher.Invoke (Processes, Current, State.Files, Number, (A0, A1, A2, others => 0), Reply); end if;
+         when 5 => Begin_Spawn (Local, Processes.Entries (Index), A0, A1, A2, Reply);
+         when 6 =>
+            if Local.Shared_Run and then not Local.Resident_Run then
+               Reply.Error := Unsupported;
             else
-               Memory.Spaces.Protect (State.Pages, Processes.Entries (Index).Space,
-                 Processes.Entries (Index).Hardware_Root, A0, A1, Rights, Reply.Error);
+               Dispatcher.Invoke (Processes, Current, State.Files, Number, (A0, A1, A2, others => 0), Reply);
+               if Reply.Error = Would_Block then Local.Wait_Child := Process.PID (A0); end if;
+            end if;
+         when 21 .. 23 =>
+            if IO_Stack /= 0 then
+               Begin_Edit (Local, Processes.Entries (Index), Number, A0, A1, A2, Reply);
+            elsif Worker.Active then Reply.Error := Busy;
+            else Dispatcher.Invoke (Processes, Current, State.Files, Number, (A0, A1, A2, others => 0), Reply); end if;
+         when 7 | 13 =>
+            if A2 <= (if Number = 7 then 15 else 7) and then (A2 and 1) /= 0 and then
+              (not Local.Shared_Run or else (A2 and 4) = 0) then
+               Rights := (True, (A2 and 2) /= 0, (A2 and 4) /= 0, True, False);
+               if not Quiesce (Root) then Reply.Error := Timed_Out;
+               elsif Number = 7 then
+                  Memory.Spaces.Allocate (State.Pages, Processes.Entries (Index).Space, Root, A0, A1, Rights,
+                                          Reply.Error, Deferred => (A2 and 8) /= 0);
+                  Reply.Value := A0;
+               else
+                  Memory.Spaces.Protect (State.Pages, Processes.Entries (Index).Space, Root, A0, A1, Rights, Reply.Error);
+               end if;
             end if;
          when 8 =>
-            Memory.Spaces.Release (State.Pages, Processes.Entries (Index).Space,
-              Processes.Entries (Index).Hardware_Root, A0, A1, Reply.Error);
+            if Quiesce (Root) then
+               Memory.Spaces.Release (State.Pages, Processes.Entries (Index).Space, Root, A0, A1, Reply.Error);
+            else Reply.Error := Timed_Out; end if;
+         when 9 =>
+            if Local.Shared_Run and then not Local.Resident_Run then Reply.Error := Unsupported;
+            else Send_Message (Current, A0, A1, A2, Reply); end if;
+         when 10 =>
+            if Local.Shared_Run and then not Local.Resident_Run then Reply.Error := Unsupported;
+            elsif A2 = 0 then Receive_Message (Processes.Entries (Index), A0, A1, Reply); end if;
          when 11 => Reply := (HAL.Clock.Now, Success);
+         when 12 => Local.Yielding := True;
+         when 17 | 18 =>
+            if not Local.Shared_Run then Reply.Error := Unsupported;
+            elsif A0 in 1 .. U64 (Mutex_Id'Last) then
+               Use_Mutex (Groups (Index), Local, Mutex_Id (A0), Number = 17, Reply.Error);
+            end if;
+         when 19 =>
+            if Local.Resident_Run and then not Local.Shared_Run and then A2 = 0 and then
+              A0 < Memory.Spaces.User_First and then Memory.Virtual.Valid_Range (A0, 1, True) then
+               declare
+                  Physical : U64;
+               begin
+                  HAL.MMU.Query_Page (Root, A0, Physical, Rights, Reply.Error);
+                  if Reply.Error = Success and then Rights.User and then Rights.Executable then
+                     Start_Group (Index, Local);
+                  else
+                     Reply.Error := Permission_Denied;
+                  end if;
+               end;
+            end if;
+            if Local.Shared_Run and then A2 = 0 then
+               Create_Thread (Index, Current, Root, A0, A1, Reply);
+            elsif not Local.Resident_Run then Reply.Error := Unsupported;
+            elsif A2 = 0 then Reply.Error := Permission_Denied; end if;
+         when 20 =>
+            if not Local.Shared_Run then Reply.Error := Unsupported;
+            else Join_Thread (Groups (Index), Local, A0, Reply);
+            end if;
+         when 24 =>
+            if not Local.Shared_Run then Reply.Error := Unsupported;
+            elsif A0 < U64 (Groups (Index).CPU_Count) then
+               if A0 = U64 (This_CPU) then Reply := (A0, Success);
+               else Local.Move_To := CPU_Request (A0);
+               end if;
+            end if;
          when others =>
             Dispatcher.Invoke (Processes, Current, State.Files, Number,
                                 (A0, A1, A2, others => 0), Reply);
       end case;
-      if Reply.Error /= Success then return 0 - U64 (Status'Pos (Reply.Error) + 1); end if;
-      if Number = 0 then HAL.Context.Leave_User (A0); end if;
-      return Reply.Value;
+      if Local.Wait_Mutex /= 0 or else Local.Wait_Thread /= 0 or else Local.Wait_IO or else
+        Local.Wait_Child /= Process.Kernel_PID or else Local.Move_To /= No_CPU or else Local.Yielding then
+         Locks.Release (Guard);
+         return HAL.Context.Parked;
+      end if;
+      if Number = 0 and then Reply.Error = Success then
+         Locks.Release (Guard);
+         HAL.Context.Leave_User (A0);
+      end if;
+      Local.Active_Root := Root;
+      Locks.Release (Guard);
+      HAL.MMU.Activate (Root);
+      return Encode (Reply);
    end Dispatch;
    procedure User_Fault (Address, Cause : U64)
      with Export, Convention => C, External_Name => "axiom_user_fault", No_Return;
    procedure User_Fault (Address, Cause : U64) is
       S : Status;
+      Local : CPU_State renames CPUs (This_CPU);
    begin
+      Leave_Root (Local);
+      Locks.Acquire (Guard);
       HAL.Console.Put ("AXIOM:USER:FAULT address="); HAL.Console.Hex (Address);
       HAL.Console.Put (" cause="); HAL.Console.Hex (Cause); HAL.Console.Line ("");
-      Faulted := True;
-      Fault_Address := Address;
-      Process.Table.Exit_Process (Processes, Current, State.Files, 128, S);
+      Local.Faulted := True;
+      Local.Fault_Address := Address;
+      if not Local.Shared_Run then
+         Process.Table.Exit_Process (Processes, Local.Current, State.Files, 128, S);
+      else
+         Release_Owned (Groups (Process.Table.Resolve (Processes, Local.Current)), Local.Current_Thread);
+      end if;
+      Locks.Release (Guard);
       HAL.Context.Leave_User (128);
    end User_Fault;
+
+   procedure User_Memory_Fault (Address, Cause : U64)
+     with Export, Convention => C, External_Name => "axiom_user_memory_fault";
+   procedure User_Memory_Fault (Address, Cause : U64) is
+      use type HAL.Context.Data_Fault;
+      Access_Type : constant HAL.Context.Data_Fault := HAL.Context.Decode_Data_Fault (Cause);
+      Local : CPU_State renames CPUs (This_CPU);
+      Root : constant U64 := Local.Active_Root;
+      Page : constant U64 := Address - Address mod Page_Size;
+      Write : constant Boolean := Access_Type = HAL.Context.Write_Miss;
+      Slot, Index : Natural;
+      Physical : U64;
+      Rights : Memory.Virtual.Permissions;
+      S : Status := Permission_Denied;
+   begin
+      if Root = 0 or else Local.Current_Task = null or else Access_Type = HAL.Context.Other_Fault then
+         User_Fault (Address, Cause);
+      end if;
+      Leave_Root (Local);
+      Locks.Acquire (Guard);
+      Slot := Process.Table.Resolve (Processes, Local.Current);
+      if Slot /= 0 then
+         declare Space : Memory.Virtual.Address_Space renames Processes.Entries (Slot).Space;
+         begin
+            Index := Memory.Virtual.Lookup (Space, Address);
+            if Index /= 0 and then Space.Entries (Index).Deferred and then
+              Memory.Virtual.Check_User (Space, Address, 1, Write) then
+               declare
+                  Task_State : Thread renames Local.Current_Task.all;
+                  Mapping : Memory.Virtual.Mapping renames Space.Entries (Index);
+                  Backing : constant U64 := Memory.Virtual.Backing_Address (Mapping, Page - Mapping.Virtual_Base);
+               begin
+                  if Backing = 0 then
+                     Prepare_Buffer (Processes.Entries (Slot), Address, 1, Write, S);
+                     Task_State.Retried_Fault_Page := U64'Last;
+                  elsif Task_State.Retried_Fault_Page /= Page or else Task_State.Retried_Fault_Access /= Access_Type then
+                     HAL.MMU.Query_Page (Root, Page, Physical, Rights, S);
+                     if S /= Success or else Physical /= Backing or else not Rights.User or else
+                       not Rights.Readable or else (Write and then not Rights.Writable) then
+                        S := Permission_Denied;
+                     else
+                        Task_State.Retried_Fault_Page := Page;
+                        Task_State.Retried_Fault_Access := Access_Type;
+                     end if;
+                  end if;
+               end;
+            end if;
+         end;
+      end if;
+      if S = Success then Local.Active_Root := Root; end if;
+      Locks.Release (Guard);
+      if S /= Success then
+         if S = Out_Of_Memory then HAL.Console.Line ("AXIOM:USER:FAULT-OOM"); end if;
+         User_Fault (Address, Cause);
+      end if;
+      HAL.MMU.Activate (Root);
+   end User_Memory_Fault;
    procedure Kernel_Fault with Export, Convention => C,
      External_Name => "axiom_kernel_fault", No_Return;
    procedure Kernel_Fault is
    begin HAL.Console.Panic ("unhandled kernel exception"); end Kernel_Fault;
+
+   procedure Suspend_User (Frame, Size : U64; Shootdown : Boolean;
+                           Reason : U64 := HAL.Context.Preempted) with No_Return;
+   procedure Suspend_User (Frame, Size : U64; Shootdown : Boolean;
+                           Reason : U64 := HAL.Context.Preempted) is
+      Local : CPU_State renames CPUs (This_CPU);
+   begin
+      if Local.Active_Frame = 0 or else Local.Active_Root = 0 or else
+        Size = 0 or else Size > HAL.Context.Max_User_Frame then
+         HAL.Console.Panic ("invalid preemption trap frame");
+      end if;
+      if Shootdown then Local.Shootdown_Count := Local.Shootdown_Count + 1; end if;
+      Leave_Root (Local);
+      Raw.Copy (Local.Active_Frame, Frame, Size);
+      HAL.Context.Leave_User (Reason);
+   end Suspend_User;
+
+   procedure User_Tick (Frame, Size : U64)
+     with Export, Convention => C, External_Name => "axiom_user_tick", No_Return;
+   procedure User_Tick (Frame, Size : U64) is
+   begin
+      HAL.Timer.Acknowledge;
+      Suspend_User (Frame, Size, False);
+   end User_Tick;
+
+   procedure User_Shootdown (Frame, Size : U64)
+     with Export, Convention => C, External_Name => "axiom_user_shootdown", No_Return;
+   procedure User_Shootdown (Frame, Size : U64) is
+      Local : CPU_State renames CPUs (This_CPU);
+   begin
+      Suspend_User (Frame, Size, Local.Shootdown_Root = Local.Active_Root);
+   end User_Shootdown;
+
+   procedure User_Block_Ready (Frame, Size : U64)
+     with Export, Convention => C, External_Name => "axiom_user_block_ready", No_Return;
+   procedure User_Block_Ready (Frame, Size : U64) is
+   begin
+      Suspend_User (Frame, Size, False, HAL.Context.Device_Ready);
+   end User_Block_Ready;
+
+   procedure Park_User (Frame, Size : U64)
+     with Export, Convention => C, External_Name => "axiom_user_park", No_Return;
+   procedure Park_User (Frame, Size : U64) is
+      Local : CPU_State renames CPUs (This_CPU);
+   begin
+      if Local.Active_Frame = 0 or else
+        (Local.Wait_Mutex = 0 and then Local.Wait_Thread = 0 and then not Local.Wait_IO and then
+         Local.Wait_Child = Process.Kernel_PID and then Local.Move_To = No_CPU and then not Local.Yielding) or else
+        Size = 0 or else Size > HAL.Context.Max_User_Frame then
+         HAL.Console.Panic ("invalid parked trap frame");
+      end if;
+      Raw.Copy (Local.Active_Frame, Frame, Size);
+      HAL.Context.Leave_User (HAL.Context.Parked);
+   end Park_User;
 
    procedure Protect_Kernel (Root : U64; Result : out Status) is
       procedure Region (First, Last : U64; W, X : Boolean) is
@@ -110,25 +1204,223 @@ package body AxiomOS.Kernel.Users is
       Region (Raw.Number (Data_Start'Address), Raw.Number (Data_End'Address), True, False);
       if Result /= Success then return; end if;
       for Address of U64_Array'(Drivers.Virtio_Block.Common_Address,
-                                Drivers.Virtio_Block.Notify_Address) loop
-         HAL.MMU.Map_Page (State.Pages, Root, Address / Page_Size * Page_Size,
-           Address / Page_Size * Page_Size, (True, True, False, False, True), Result);
-         if Result /= Success then return; end if;
+                                Drivers.Virtio_Block.Notify_Address,
+                                Drivers.Virtio_Block.Config_Address,
+                                Drivers.Virtio_Block.Interrupt_Table_Address,
+                                Drivers.Virtio_Block.Interrupt_Status_Address,
+                                Devices.Entropy_Config_Address,
+                                Drivers.Virtio_Entropy.Common_Address,
+                                Drivers.Virtio_Entropy.Notify_Address,
+                                Drivers.Virtio_Entropy.Interrupt_Table_Address,
+                                Drivers.Virtio_Entropy.Interrupt_Status_Address,
+                                HAL.Interrupts.Block_Controller_Address) loop
+         if Address /= 0 then
+            HAL.MMU.Map_Page (State.Pages, Root, Address / Page_Size * Page_Size,
+              Address / Page_Size * Page_Size, (True, True, False, False, True), Result);
+            if Result /= Success then return; end if;
+         end if;
       end loop;
    end Protect_Kernel;
+
+   procedure Check_High_Translation (Info : Boot.Protocol.Boot_Info) is
+      Address : constant U64 := 2 ** 39 + Page_Size;
+      Pattern : constant U64 := 16#A67F_481D_9B52_CE30#;
+      Backing, Root, Observed : U64;
+      S : Status;
+   begin
+      Memory.Physical.Allocate (State.Pages, 1, Page_Size, Memory.Physical.Kernel, Backing, S);
+      if S /= Success then HAL.Console.Panic ("high translation backing"); end if;
+      HAL.MMU.Create (State.Pages, Info, Root, S);
+      if S /= Success then HAL.Console.Panic ("high translation root"); end if;
+      Protect_Kernel (Root, S);
+      if S /= Success then HAL.Console.Panic ("high translation protection"); end if;
+      HAL.MMU.Map_Page (State.Pages, Root, Address, Backing,
+        (True, True, False, False, False), S);
+      if S /= Success then HAL.Console.Panic ("high translation map"); end if;
+      HAL.MMU.Activate (Root);
+      Raw.Store64 (Address, Pattern);
+      Observed := Raw.Load64 (Backing);
+      HAL.MMU.Activate (Kernel_Root);
+      if Observed /= Pattern then HAL.Console.Panic ("high translation mismatch"); end if;
+      HAL.MMU.Destroy (State.Pages, Root);
+      Memory.Physical.Release (State.Pages, Backing, 1, S);
+      if S /= Success then HAL.Console.Panic ("high translation release"); end if;
+      HAL.Console.Line ("AXIOM:MMU:HIGH:PASS");
+   end Check_High_Translation;
+
+   procedure Check_Fragmented_Mapping (Arena : in out Memory.Physical.Allocator) is
+      Base : constant U64 := Memory.Spaces.User_First + 2 ** 21 - Page_Size;
+      Budget_Required : constant := 6;
+      Backing, Reserved, First, Second : U64;
+      Space : Memory.Virtual.Address_Space;
+      Writable : constant Memory.Virtual.Permissions := (True, True, False, True, False);
+      Read_Only : constant Memory.Virtual.Permissions := (True, False, False, True, False);
+      Rights : Memory.Virtual.Permissions;
+      Data : Bytes (0 .. 7);
+      Pattern : constant Bytes := (11, 22, 33, 44, 55, 66, 77, 88);
+      S : Status;
+   begin
+      Memory.Physical.Allocate (State.Pages, 2 * Budget_Required, Page_Size, Memory.Physical.Kernel, Backing, S);
+      if S /= Success then HAL.Console.Panic ("fragmented test backing"); end if;
+      for Budget in 1 .. Budget_Required loop
+         Memory.Physical.Reset (Arena);
+         Memory.Physical.Add_Region (Arena, Backing, U64 (2 * Budget) * Page_Size, S);
+         if S /= Success then HAL.Console.Panic ("fragmented test arena"); end if;
+         Memory.Physical.Allocate (Arena, 2 * Budget, Page_Size, Memory.Physical.Kernel, Reserved, S);
+         if S /= Success or else Reserved /= Backing then HAL.Console.Panic ("fragmented test reserve"); end if;
+         for Index in 0 .. Budget - 1 loop
+            Raw.Store64 (Backing + U64 (2 * Index) * Page_Size, U64'Last);
+            Memory.Physical.Release (Arena, Backing + U64 (2 * Index) * Page_Size, 1, S);
+            if S /= Success then HAL.Console.Panic ("fragmented test release"); end if;
+         end loop;
+         Memory.Spaces.Allocate (Arena, Space, Kernel_Root, Base, 2 * Page_Size, Writable, S);
+         if Budget < Budget_Required then
+            if S /= Out_Of_Memory then HAL.Console.Panic ("fragmented allocation OOM"); end if;
+         else
+            if S /= Success then HAL.Console.Panic ("fragmented allocation"); end if;
+            HAL.MMU.Query_Page (Kernel_Root, Base, First, Rights, S);
+            if S /= Success or else not Rights.Writable or else Raw.Load64 (First) /= 0 then
+               HAL.Console.Panic ("fragmented first leaf");
+            end if;
+            HAL.MMU.Query_Page (Kernel_Root, Base + Page_Size, Second, Rights, S);
+            if S /= Success or else not Rights.Writable or else Raw.Load64 (Second) /= 0 or else
+              Second = First or else Second = First + Page_Size or else First = Second + Page_Size then
+               HAL.Console.Panic ("fragmented second leaf");
+            end if;
+            User_Copy.Write (Space, Base + Page_Size - 4, Pattern, S);
+            if S /= Success or else Raw.Load8 (First + Page_Size - 4) /= 11 or else Raw.Load8 (Second) /= 55 then
+               HAL.Console.Panic ("fragmented write");
+            end if;
+            Memory.Spaces.Protect (Arena, Space, Kernel_Root, Base, 2 * Page_Size, Read_Only, S);
+            if S /= Success then HAL.Console.Panic ("fragmented protect"); end if;
+            for Index in 0 .. 1 loop
+               HAL.MMU.Query_Page (Kernel_Root, Base + U64 (Index) * Page_Size, Reserved, Rights, S);
+               if S /= Success or else Rights.Writable or else Reserved /= (if Index = 0 then First else Second) then
+                  HAL.Console.Panic ("fragmented protected leaf");
+               end if;
+            end loop;
+            User_Copy.Write (Space, Base + Page_Size - 4, (0 .. 7 => 0), S);
+            if S /= Permission_Denied then HAL.Console.Panic ("fragmented write protection"); end if;
+            User_Copy.Read (Space, Base + Page_Size - 4, Data, S);
+            if S /= Success or else Data /= Pattern then HAL.Console.Panic ("fragmented read"); end if;
+            Memory.Spaces.Release (Arena, Space, Kernel_Root, Base, 2 * Page_Size, S);
+            if S /= Success then HAL.Console.Panic ("fragmented unmap"); end if;
+         end if;
+         if Arena.Available /= Budget or else Memory.Virtual.Check_User (Space, Base, 1) then
+            HAL.Console.Panic ("fragmented reclaim");
+         end if;
+         for Index in 0 .. 1 loop
+            HAL.MMU.Query_Page (Kernel_Root, Base + U64 (Index) * Page_Size, Reserved, Rights, S);
+            if S /= Not_Found then HAL.Console.Panic ("fragmented stale leaf"); end if;
+         end loop;
+         Memory.Spaces.Allocate (Arena, Space, Kernel_Root, Base, 2 * Page_Size, Writable, S, Deferred => True);
+         if S /= Success or else Arena.Available /= Budget - 1 then HAL.Console.Panic ("deferred reservation"); end if;
+         HAL.MMU.Query_Page (Kernel_Root, Base, Reserved, Rights, S);
+         if S /= Not_Found then HAL.Console.Panic ("deferred reservation installed PTE"); end if;
+         Memory.Spaces.Protect (Arena, Space, Kernel_Root, Base, 2 * Page_Size, Read_Only, S);
+         if S /= Success then HAL.Console.Panic ("deferred protect"); end if;
+         Memory.Spaces.Populate (Arena, Space, Kernel_Root, Base, 1, True, S);
+         if S /= Permission_Denied or else Arena.Available /= Budget - 1 then HAL.Console.Panic ("deferred write"); end if;
+         Memory.Spaces.Populate (Arena, Space, Kernel_Root, Base, 2 * Page_Size, False, S);
+         if Budget < Budget_Required then
+            if S /= Out_Of_Memory or else Arena.Available /= Budget - 1 or else
+              Memory.Virtual.Check_User (Space, Base, 1, Resident => True) then
+               HAL.Console.Panic ("deferred range OOM rollback");
+            end if;
+            HAL.MMU.Query_Page (Kernel_Root, Base, First, Rights, S);
+            if S /= Not_Found then HAL.Console.Panic ("deferred range retained a PTE"); end if;
+         elsif S /= Success or else not Memory.Virtual.Check_User (Space, Base, 2 * Page_Size, Resident => True) then
+            HAL.Console.Panic ("deferred range populate");
+         end if;
+         Memory.Spaces.Populate (Arena, Space, Kernel_Root, Base, 1, False, S);
+         if Budget < Budget_Required - 2 then
+            if S /= Out_Of_Memory or else Arena.Available /= Budget - 1 then HAL.Console.Panic ("deferred OOM"); end if;
+         else
+            if S /= Success then HAL.Console.Panic ("deferred populate"); end if;
+            HAL.MMU.Query_Page (Kernel_Root, Base, First, Rights, S);
+            if S /= Success or else Rights.Writable or else Raw.Load64 (First) /= 0 then
+               HAL.Console.Panic ("deferred leaf");
+            end if;
+            if Budget < Budget_Required then
+               Memory.Spaces.Populate (Arena, Space, Kernel_Root, Base, 2 * Page_Size, False, S);
+               if S /= Out_Of_Memory then HAL.Console.Panic ("deferred second leaf OOM"); end if;
+               HAL.MMU.Query_Page (Kernel_Root, Base, Second, Rights, S);
+               if S /= Success or else First /= Second then HAL.Console.Panic ("rollback lost pre-existing leaf"); end if;
+            end if;
+         end if;
+         Memory.Spaces.Release (Arena, Space, Kernel_Root, Base, 2 * Page_Size, S);
+         if S /= Success or else Arena.Available /= Budget then HAL.Console.Panic ("deferred reclaim"); end if;
+      end loop;
+      Arena.Emergency_Reserve := 1;
+      Memory.Spaces.Allocate (Arena, Space, Kernel_Root, Base, 2 * Page_Size, Writable, S);
+      if S /= Out_Of_Memory or else Arena.Available /= Budget_Required or else
+        Memory.Virtual.Check_User (Space, Base, 1) then HAL.Console.Panic ("emergency reserve eager rollback"); end if;
+      Memory.Spaces.Allocate (Arena, Space, Kernel_Root, Base, 2 * Page_Size, Writable, S, Deferred => True);
+      if S /= Success then HAL.Console.Panic ("emergency reserve deferred mapping"); end if;
+      Memory.Spaces.Populate (Arena, Space, Kernel_Root, Base, 2 * Page_Size, False, S);
+      if S /= Out_Of_Memory or else Arena.Available /= Budget_Required - 1 or else
+        Memory.Virtual.Check_User (Space, Base, 1, Resident => True) then
+         HAL.Console.Panic ("emergency reserve demand rollback");
+      end if;
+      Memory.Spaces.Release (Arena, Space, Kernel_Root, Base, 2 * Page_Size, S);
+      if S /= Success or else Arena.Available /= Budget_Required then HAL.Console.Panic ("emergency reserve reclaim"); end if;
+      declare
+         Pressure_Base : constant U64 := Base + Page_Size;
+         Zero_Page : constant U64 := Pressure_Base + Page_Size;
+         Target : constant U64 := Zero_Page + Page_Size;
+         Budget : constant := 8;
+         Watermark : Natural;
+      begin
+         Memory.Physical.Reset (Arena);
+         Memory.Physical.Add_Region (Arena, Backing, Budget * Page_Size, S);
+         if S /= Success then HAL.Console.Panic ("pressure test arena"); end if;
+         Memory.Spaces.Allocate (Arena, Space, Kernel_Root, Pressure_Base, 3 * Page_Size, Writable,
+                                 S, Deferred => True);
+         if S /= Success then HAL.Console.Panic ("pressure test reservation"); end if;
+         Memory.Spaces.Populate (Arena, Space, Kernel_Root, Pressure_Base, 2 * Page_Size, True, S);
+         if S /= Success or else Arena.Available = 0 then HAL.Console.Panic ("pressure test budget"); end if;
+         Watermark := Arena.Available;
+         Arena.Emergency_Reserve := Watermark;
+         User_Copy.Write (Space, Pressure_Base + Page_Size - 8, Pattern, S);
+         if S /= Success then HAL.Console.Panic ("pressure test pattern"); end if;
+         Memory.Spaces.Populate_With_Reclaim (Arena, Space, Kernel_Root, Zero_Page, 2 * Page_Size, True, S);
+         if S /= Out_Of_Memory or else not Memory.Virtual.Check_User (Space, Zero_Page, 1, Resident => True) then
+            HAL.Console.Panic ("pressure reclaim inside requested range");
+         end if;
+         Memory.Spaces.Populate_With_Reclaim (Arena, Space, Kernel_Root, Target, 1, True, S);
+         if S /= Success or else Arena.Available /= Watermark then HAL.Console.Panic ("pressure reclaim retry"); end if;
+         HAL.MMU.Query_Page (Kernel_Root, Zero_Page, First, Rights, S);
+         if S /= Not_Found or else Memory.Virtual.Check_User (Space, Zero_Page, 1, Resident => True) then
+            HAL.Console.Panic ("pressure reclaim stale backing");
+         end if;
+         User_Copy.Read (Space, Pressure_Base + Page_Size - 8, Data, S);
+         if S /= Success or else Data /= Pattern then HAL.Console.Panic ("pressure reclaim lost data"); end if;
+         Memory.Spaces.Populate_With_Reclaim (Arena, Space, Kernel_Root, Zero_Page, 1, False, S);
+         if S /= Success or else Arena.Available /= Watermark then HAL.Console.Panic ("pressure reclaim refault"); end if;
+         User_Copy.Read (Space, Zero_Page, Data, S);
+         if S /= Success or else Data /= (Data'Range => 0) then HAL.Console.Panic ("pressure reclaim nonzero refault"); end if;
+         Memory.Spaces.Release (Arena, Space, Kernel_Root, Pressure_Base, 3 * Page_Size, S);
+         if S /= Success or else Arena.Available /= Budget then HAL.Console.Panic ("pressure release"); end if;
+      end;
+      Memory.Physical.Release (State.Pages, Backing, 2 * Budget_Required, S);
+      if S /= Success then HAL.Console.Panic ("fragmented test backing release"); end if;
+      HAL.Console.Line ("AXIOM:MMU:FRAGMENTED:PASS");
+      HAL.Console.Line ("AXIOM:MMU:POPULATE-ROLLBACK:PASS");
+      HAL.Console.Line ("AXIOM:MMU:EMERGENCY-RESERVE:PASS");
+      HAL.Console.Line ("AXIOM:MMU:PRESSURE-RECLAIM:PASS");
+   end Check_Fragmented_Mapping;
 
    procedure Check_Leaf_Rollback is
       Arena : Memory.Physical.Allocator;
       Backing, PA : U64;
       Rights : Memory.Virtual.Permissions;
       S : Status;
-      Base : constant U64 := Memory.Spaces.User_First;
+      Base : constant U64 := 2 ** 40;
+      Table_Pages : constant := 3;
    begin
       Memory.Physical.Allocate (State.Pages, 4, Page_Size, Memory.Physical.Kernel, Backing, S);
       if S /= Success then HAL.Console.Panic ("leaf test backing"); end if;
-      -- All backends need two missing levels at this address. Exhaust at each
-      -- level, then verify unmap prunes the partial path without losing pages.
-      for Budget in 0 .. 2 loop
+      for Budget in 0 .. Table_Pages loop
          Memory.Physical.Reset (Arena);
          if Budget > 0 then
             Memory.Physical.Add_Region (Arena, Backing, U64 (Budget) * Page_Size, S);
@@ -136,11 +1428,18 @@ package body AxiomOS.Kernel.Users is
          end if;
          HAL.MMU.Map_Page (Arena, Kernel_Root, Base, Backing + 3 * Page_Size,
            (True, True, False, True, False), S);
-         if (Budget < 2 and then S /= Out_Of_Memory) or else
-           (Budget = 2 and then S /= Success) then HAL.Console.Panic ("leaf allocation budget"); end if;
+         if (Budget < Table_Pages and then S /= Out_Of_Memory) or else
+           (Budget = Table_Pages and then S /= Success) then
+            HAL.Console.Put ("leaf budget="); HAL.Console.Hex (U64 (Budget));
+            HAL.Console.Put (" status="); HAL.Console.Hex (U64 (Status'Pos (S)));
+            HAL.Console.Put (" available="); HAL.Console.Hex (U64 (Arena.Available));
+            HAL.Console.Line ("");
+            HAL.Console.Panic ("leaf allocation budget");
+         end if;
          HAL.MMU.Query_Page (Kernel_Root, Base, PA, Rights, S);
-         if (Budget < 2 and then S /= Not_Found) or else
-           (Budget = 2 and then (S /= Success or else PA /= Backing + 3 * Page_Size or else not Rights.User)) then
+         if (Budget < Table_Pages and then S /= Not_Found) or else
+           (Budget = Table_Pages and then
+              (S /= Success or else PA /= Backing + 3 * Page_Size or else not Rights.User)) then
             HAL.Console.Panic ("leaf query");
          end if;
          HAL.MMU.Unmap_Page (Arena, Kernel_Root, Base, S);
@@ -152,42 +1451,84 @@ package body AxiomOS.Kernel.Users is
       Memory.Physical.Release (State.Pages, Backing, 4, S);
       if S /= Success then HAL.Console.Panic ("leaf test release"); end if;
       HAL.Console.Line ("AXIOM:MMU:LEAF:PASS");
+      Check_Fragmented_Mapping (Arena);
    end Check_Leaf_Rollback;
 
-   procedure Execute (Info : Boot.Protocol.Boot_Info; Path : String;
-                       Expect_Fault : Boolean; Result : out Status;
-                       Expected_Address : U64 := 0) is
+   procedure Release_Process_Memory (Id : Process.PID) is
+      Slot : constant Natural := Process.Table.Resolve (Processes, Id);
+      S : Status;
+   begin
+      if Slot = 0 or else Processes.Entries (Slot).State /= Process.Zombie or else
+        Processes.Entries (Slot).Hardware_Root = 0 then
+         HAL.Console.Panic ("attempt to reclaim live process");
+      end if;
+      HAL.MMU.Destroy (State.Pages, Processes.Entries (Slot).Hardware_Root);
+      for Mapping of Processes.Entries (Slot).Space.Entries loop
+         if Mapping.Active then
+            Memory.Spaces.Release_Backing (State.Pages, Mapping, S);
+            if S /= Success then HAL.Console.Panic ("process mapping reclaim"); end if;
+         end if;
+      end loop;
+      Processes.Entries (Slot).Hardware_Root := 0;
+   end Release_Process_Memory;
+
+   procedure Reap (Id : Process.PID; Code : out U32) is
+      Slot : constant Natural := Process.Table.Resolve (Processes, Id);
+      S : Status;
+   begin
+      Release_Process_Memory (Id);
+      Process.Table.Wait (Processes, Processes.Entries (Slot).Parent, Id, Code, S);
+      if S /= Success then HAL.Console.Panic ("process reap"); end if;
+   end Reap;
+
+   procedure Abort_Process (Id : Process.PID) is
+      Slot : constant Natural := Process.Table.Resolve (Processes, Id);
+      S : Status;
+      Code : U32;
+   begin
+      if Slot = 0 then return; end if;
+      if Processes.Entries (Slot).State /= Process.Zombie then
+         Process.Table.Exit_Process (Processes, Id, State.Files, 127, S);
+         if S /= Success then HAL.Console.Panic ("process cancellation"); end if;
+      end if;
+      if Processes.Entries (Slot).Hardware_Root /= 0 then Release_Process_Memory (Id); end if;
+      Process.Table.Wait (Processes, Processes.Entries (Slot).Parent, Id, Code, S);
+      if S /= Success then HAL.Console.Panic ("process cancellation reap"); end if;
+   end Abort_Process;
+
+   procedure Reparent_Children (Parent : Process.PID) is
+   begin
+      for Slot in Processes.Entries'Range loop
+         if Processes.Entries (Slot).State /= Process.Unused and then Processes.Entries (Slot).Parent = Parent then
+            if Processes.Entries (Slot).State = Process.Zombie and then
+              Processes.Entries (Slot).Hardware_Root = 0 then
+               Abort_Process (Process.PID (U64 (Processes.Entries (Slot).Generation) * 256 + U64 (Slot)));
+            else
+               Processes.Entries (Slot).Parent := Process.Kernel_PID;
+            end if;
+         end if;
+      end loop;
+   end Reparent_Children;
+
+   procedure Load (Info : Boot.Protocol.Boot_Info; Path : String;
+                   Id : out Process.PID; Result : out Status; Shared_Threads : Natural := 0;
+                   May_Edit_Files : Boolean := False; Parent : Process.PID := Process.Kernel_PID;
+                   Transport : Storage.Device := (others => <>)) is
+      use type Storage.Read_Operation, VFS.Node_Kind;
       Node : VFS.Node_Id;
       Image : Bytes (0 .. VFS.Max_File_Size - 1);
       Image_Length : Natural;
       Plan : Boot.ELF.Layout;
-      Root, Physical, Length, Value : U64;
+      Root, Physical, Length : U64;
       Slot : Natural;
-      Code : U32;
       H : IO.Handle;
       S : Status;
-      Available : constant Natural := State.Pages.Available;
-      procedure Cleanup (Abort_Load : Boolean := False) is
+      Identity : Process.Credentials;
+      procedure Cancel_Load is
       begin
-         HAL.MMU.Activate (Kernel_Root);
-         HAL.MMU.Destroy (State.Pages, Root);
-         if Current /= Process.Kernel_PID then
-            for M of Processes.Entries (Slot).Space.Entries loop
-               if M.Active then
-                  Memory.Physical.Release (State.Pages, M.Physical_Base,
-                                            Positive (M.Length / Page_Size), S);
-               end if;
-            end loop;
-         end if;
-         if Abort_Load and then Current /= Process.Kernel_PID then
-            Process.Table.Exit_Process (Processes, Current, State.Files, 127, S);
-            Process.Table.Wait (Processes, Process.Kernel_PID, Current, Code, S);
-            Current := Process.Kernel_PID;
-         end if;
-         if State.Pages.Available /= Available then
-            HAL.Console.Panic ("process page reclamation");
-         end if;
-      end Cleanup;
+         Abort_Process (Id);
+         Id := Process.Kernel_PID;
+      end Cancel_Load;
       procedure Install (VA, PA, Size : U64; Rights : Memory.Virtual.Permissions) is
       begin
          Memory.Virtual.Map (Processes.Entries (Slot).Space, VA, PA, Size, Rights, Result);
@@ -203,9 +1544,20 @@ package body AxiomOS.Kernel.Users is
          end loop;
       end Install;
    begin
-      VFS.Mounts.Lookup (State.Files, Path, Node, Result);
+      Id := Process.Kernel_PID;
+      if Parent /= Process.Kernel_PID then
+         Slot := Process.Table.Resolve (Processes, Parent);
+         if Slot = 0 then Result := Bad_Handle; return; end if;
+         Identity := Processes.Entries (Slot).Identity;
+      end if;
+      if Transport.Read /= null then
+         VFS.Mounts.Lookup (State.Files, Path, Node, Result, Block.Read'Access, Transport.Read);
+      else
+         VFS.Mounts.Lookup (State.Files, Path, Node, Result);
+      end if;
       if Result /= Success then return; end if;
-      VFS.Mounts.Read (State.Files, Node, 0, Image, Image_Length, Result);
+      if State.Files.Nodes (Node).Kind /= VFS.Regular then Result := Invalid_Argument; return; end if;
+      VFS.Mounts.Read (State.Files, Node, 0, Image, Image_Length, Result, Transport);
       if Result /= Success then return; end if;
       if Image_Length = 0 or else U64 (Image_Length) /= U64 (State.Files.Nodes (Node).Length) then
          Result := Unsupported; return;
@@ -224,55 +1576,1067 @@ package body AxiomOS.Kernel.Users is
       if Result /= Success then return; end if;
       Protect_Kernel (Root, Result);
       if Result /= Success then HAL.MMU.Destroy (State.Pages, Root); return; end if;
-      Process.Table.Create (Processes, Process.Kernel_PID, (1000, 1000), Current, Result);
+      Process.Table.Create (Processes, Parent, Identity, Id, Result);
       if Result /= Success then HAL.MMU.Destroy (State.Pages, Root); return; end if;
-      Slot := Process.Table.Resolve (Processes, Current);
+      Slot := Process.Table.Resolve (Processes, Id);
       Processes.Entries (Slot).Hardware_Root := Root;
+      Processes.Entries (Slot).May_Edit_Files := May_Edit_Files;
       for I in 1 .. Plan.Count loop
          declare Seg : Boot.ELF.Segment renames Plan.Segments (I);
          begin
             Length := ((Seg.Memory_Size + Page_Size - 1) / Page_Size) * Page_Size;
             Memory.Physical.Allocate (State.Pages, Positive (Length / Page_Size),
                                       Page_Size, Memory.Physical.Process, Physical, Result);
-            if Result /= Success then Cleanup (Abort_Load => True); return; end if;
+            if Result /= Success then Cancel_Load; return; end if;
             Raw.Zero (Physical, Length);
             Raw.Copy (Physical, Raw.Number (Image'Address) + Seg.Offset, Seg.File_Size);
             HAL.CPU.Sync_Code (Physical, Length);
             Install (Seg.Virtual_Base, Physical, Length,
                      (True, (Seg.Flags and 2) /= 0, (Seg.Flags and 1) /= 0, True, False));
-            if Result /= Success then Cleanup (Abort_Load => True); return; end if;
+            if Result /= Success then Cancel_Load; return; end if;
          end;
       end loop;
-      Memory.Physical.Allocate (State.Pages, 4, Page_Size, Memory.Physical.Process, Physical, Result);
-      if Result /= Success then Cleanup (Abort_Load => True); return; end if;
-      Raw.Zero (Physical, 4 * Page_Size);
-      Install (16#801000#, Physical, 4 * Page_Size, (True, True, False, True, False));
-      if Result /= Success then Cleanup (Abort_Load => True); return; end if;
+      for Index in 0 .. Natural'Max (1, Shared_Threads) - 1 loop
+         Memory.Physical.Allocate (State.Pages, Thread_Probe.Stack_Pages, Page_Size,
+                                   Memory.Physical.Process, Physical, Result);
+         if Result /= Success then Cancel_Load; return; end if;
+         Raw.Zero (Physical, Stack_Size);
+         Install (Stack_Top (Index) - Stack_Size, Physical, Stack_Size, (True, True, False, True, False));
+         if Result /= Success then Cancel_Load; return; end if;
+      end loop;
+      if Shared_Threads > 0 then
+         Memory.Physical.Allocate (State.Pages, 1, Page_Size, Memory.Physical.Process, Physical, Result);
+         if Result /= Success then Cancel_Load; return; end if;
+         Raw.Zero (Physical, Page_Size);
+         Raw.Store64 (Physical, U64 (Shared_Threads));
+         Install (Thread_Probe.Results_Page, Physical, Page_Size, (True, True, False, True, False));
+         if Result /= Success then Cancel_Load; return; end if;
+      end if;
       IO.Handles.Open (Processes.Entries (Slot).Handles, State.Files, "/dev/console",
                        (False, True), H, Result);
-      if Result /= Success then Cleanup (Abort_Load => True); return; end if;
-      Process.Table.Make_Ready (Processes, Current, Plan.Entry_Point, 16#805000#, Result);
-      if Result /= Success then Cleanup (Abort_Load => True); return; end if;
-      Process.Table.Start (Processes, Current, Result);
-      if Result /= Success then Cleanup (Abort_Load => True); return; end if;
-      Faulted := False; Fault_Address := 0;
-      HAL.MMU.Activate (Root);
-      Value := HAL.Context.Enter_User (Plan.Entry_Point, 16#805000#);
-      Cleanup;
-      Process.Table.Wait (Processes, Process.Kernel_PID, Current, Code, Result);
-      Current := Process.Kernel_PID;
-      if Result = Success and then
-        (Faulted /= Expect_Fault or else (not Expect_Fault and then Value /= 0) or else
-         (Expect_Fault and then (Code /= 128 or else Fault_Address /= Expected_Address)))
-      then Result := Corrupt; end if;
+      if Result /= Success then Cancel_Load; return; end if;
+      Process.Table.Make_Ready (Processes, Id, Plan.Entry_Point, Stack_Top (0), Result);
+      if Result /= Success then Cancel_Load; end if;
+   end Load;
+
+   type Run_Plan is record
+      Yield_Switched : Boolean := False;
+      Child_Wait_Resumed : Boolean := False;
+      Threads : Thread_Array (1 .. 2);
+      Queue : Fair.Manager;
+      Expect_Fault : Boolean;
+      Expected_Address : U64;
+      Copies : Natural;
+      Shared, Check_Read : Boolean;
+      Probe_Group : Natural := 0;
+   end record;
+   Plans : array (SMP.CPU_Index) of Run_Plan;
+   Ready_CPUs : aliased U32 with Atomic;
+
+   function Pick_Thread (CPU : SMP.CPU_Index; Entity : Fair.Entity_Id) return Thread_Access is
+      Plan : Run_Plan renames Plans (CPU);
+   begin
+      if not Plan.Shared then
+         for Task_State of Plan.Threads loop
+            if Task_State.Entity = Entity then return Task_State'Access; end if;
+         end loop;
+         for Task_State of Children loop
+            if Task_State.CPU = CPU and then Task_State.Entity = Entity then return Task_State'Access; end if;
+         end loop;
+      end if;
+      for Group of Groups loop
+         if Group.Live /= 0 then
+            for Id in 1 .. Group.Limit loop
+               declare Context : constant Thread_Access := Group.Threads (Id).Context;
+               begin
+                  if Context /= null and then Context.CPU = CPU and then Context.Entity = Entity then
+                     return Context;
+                  end if;
+               end;
+            end loop;
+         end if;
+      end loop;
+      return null;
+   end Pick_Thread;
+
+   procedure Initialize_CPU (CPU : SMP.CPU_Index; Argument : U64; Result : out Status) is
+      pragma Unreferenced (Argument);
+   begin
+      HAL.Context.Initialize (CPUs (CPU).Trap_Stack, U64 (CPU), CPUs (CPU).Local, Result);
+      if Result /= Success then return; end if;
+      if HAL.Context.Enable_Extended = 0 then Result := Unsupported; return; end if;
+      HAL.MMU.Activate (Kernel_Root);
+      HAL.Timer.Initialize (Saved_Info, Result, CPU = State.CPUs.Bootstrap);
+      if Result /= Success then return; end if;
+      if State.CPUs.Count > 1 then
+         HAL.Interrupts.Initialize_Shootdown (U64 (CPU), State.CPUs.CPUs (CPU).Hardware_Id, Result);
+      end if;
+      if Result = Success then Fibers.Enable_CPU (CPU); end if;
+   end Initialize_CPU;
+
+   procedure Queue_IO (Task_State : not null Thread_Access; CPU : SMP.CPU_Index) is
+   begin
+      Task_State.IO_CPU := CPU;
+      Task_State.IO_Request.Phase := Queued;
+      Task_State.Next_IO := null;
+      if IO_Tail = null then IO_Head := Task_State;
+      else IO_Tail.Next_IO := Task_State; end if;
+      IO_Tail := Task_State;
+   end Queue_IO;
+
+   procedure Service_IO (Result : out Status) is
+      Starting : constant Boolean := IO_Owner = null;
+      Owner : Thread_Access := IO_Owner;
+   begin
+      Result := Success;
+      if Starting then
+         Owner := IO_Head;
+         if Owner = null then return; end if;
+         IO_Head := Owner.Next_IO;
+         if IO_Head = null then IO_Tail := null; end if;
+         Owner.Next_IO := null;
+         IO_Owner := Owner;
+      elsif not IO_Ready then
+         return;
+      end if;
+      declare
+         Request : IO_Call renames Owner.IO_Request;
+         Target : CPU_State renames CPUs (Owner.IO_CPU);
+      begin
+         if Starting then
+            Request.Phase := In_Flight;
+            Start_IO;
+         else
+            Continue_IO;
+         end if;
+         if Worker.Active then return; end if;
+         if Request.Operation = Read_Data and then Request.Reply.Error = Success then
+            Read_Wakes := Read_Wakes + Worker.Read_Wakes;
+            Read_Batches := Read_Batches + Worker.Read_Batches;
+         end if;
+         Request.IRQ_Completed := (if Request.Operation in Open_File | Read_Data then Worker.Read_Wakes > 0
+                                   else Worker.Flush_Wakes > 0);
+         IO_Owner := null;
+         Request.Phase := Ready;
+         if Target.Ready_IO_Tail = null then Target.Ready_IO_Head := Owner;
+         else Target.Ready_IO_Tail.Next_IO := Owner; end if;
+         Target.Ready_IO_Tail := Owner;
+      end;
+      Kick (Owner.IO_CPU);
+   end Service_IO;
+
+   procedure Enqueue_Child (Plan : in out Run_Plan; Child : Process.PID;
+                            Argument : U64; Result : out Status; Resident : Boolean;
+                            On_CPU : CPU_Request := No_CPU) is
+      Slot : constant Natural := Process.Table.Resolve (Processes, Child);
+      Destination : SMP.CPU_Index := This_CPU;
+   begin
+      if Slot = 0 then Result := Corrupt; return; end if;
+      declare
+         Task_State : Thread renames Children (Slot);
+      begin
+         Result := Success;
+         if Resident then
+            Destination := (if On_CPU = No_CPU then Least_Loaded (This_CPU) else On_CPU);
+         end if;
+         Reset_Context (Task_State, Child, Destination, 0, Argument);
+         Groups (Slot).Live := 0;
+         if Resident then
+            Task_State.Pending_Admission := True;
+         else
+            Fair.Enqueue (Plan.Queue, Fair.Weight_Unit, 1, Task_State.Entity, Result);
+            if Result /= Success then Abort_Process (Child); return; end if;
+         end if;
+         if Resident then
+            CPUs (Destination).Assigned := CPUs (Destination).Assigned + 1;
+            Residents := Residents + 1;
+            CPUs (Destination).Pending_Admissions := CPUs (Destination).Pending_Admissions + 1;
+            Kick (Destination);
+         end if;
+      end;
+   end Enqueue_Child;
+
+   procedure Balance_Ready (CPU : SMP.CPU_Index; Yielded : in out Fair.Entity_Id; Result : out Status) is
+      Local : CPU_State renames CPUs (CPU);
+      Queue : Fair.Manager renames Plans (CPU).Queue;
+      Destination : CPU_Request := No_CPU;
+      Source_Load : constant Natural := Fair.Count (Queue);
+      Target_Load : Natural := Source_Load;
+      Now : constant U64 := HAL.Clock.Now;
+      function Can_Donate (Task_State : Thread) return Boolean is
+        (Task_State.CPU = CPU and then Task_State.Entity /= Fair.No_Entity and then
+         Task_State.Saved and then not Task_State.Pending_Admission and then Task_State.Waiting_For = 0 and then
+         Task_State.Joining = 0 and then Task_State.Waiting_Child = Process.Kernel_PID and then
+         Task_State.IO_Request.Phase = Vacant and then
+         (Task_State.Migrated_At = 0 or else Now - Task_State.Migrated_At >= Balance_Interval));
+      procedure Donate (Task_State : in out Thread) is
+      begin
+         Task_State.Admission_Credit := U64 (I64'Max (0, Fair.Lag (Queue, Task_State.Entity)));
+         Fair.Remove (Queue, Task_State.Entity, Result);
+         if Result /= Success then return; end if;
+         if Task_State.Entity = Yielded then Yielded := Fair.No_Entity; end if;
+         Task_State.Entity := Fair.No_Entity;
+         Task_State.CPU := Destination;
+         Task_State.Migrated_At := Now;
+         Task_State.Pending_Admission := True;
+         Local.Runnable_Count := Source_Load - 1;
+         Local.Last_Balance := Now;
+         Local.Assigned := Local.Assigned - 1;
+         CPUs (Destination).Assigned := CPUs (Destination).Assigned + 1;
+         CPUs (Destination).Pending_Admissions := CPUs (Destination).Pending_Admissions + 1;
+         if Balance_Probe = Busy_Target and then Target_Load > 0 and then
+           Task_State.Argument in 2 ** 31 + 4 .. 2 ** 31 + 6 then Busy_Donation := True; end if;
+         Kick (Destination);
+      end Donate;
+   begin
+      Result := Success;
+      if Serving_CPUs < 2 then return; end if;
+      Locks.Acquire (Guard);
+      Local.Runnable_Count := Source_Load;
+      if Source_Load < 2 then Locks.Release (Guard); return; end if;
+      for Peer in 0 .. Serving_CPUs - 1 loop
+         if Peer /= CPU then
+            declare
+               Target : CPU_State renames CPUs (Peer);
+               Load : constant Natural := Target.Runnable_Count + Target.Pending_Admissions;
+            begin
+               if Target.Assigned = 0 then
+                  Destination := Peer;
+                  Target_Load := 0;
+                  exit;
+               elsif Now - Local.Last_Balance >= Balance_Interval and then Load < Target_Load and then
+                 Source_Load >= Load + 2 then
+                  Destination := Peer;
+                  Target_Load := Load;
+               end if;
+            end;
+         end if;
+      end loop;
+      if Destination /= No_CPU then
+         for Index in Children'Range loop
+            declare
+               Task_State : Thread renames Children (Index);
+            begin
+               if Task_State.Owner = 0 and then Processes.Entries (Index).State = Process.Ready and then
+                 Can_Donate (Task_State) then
+                  Donate (Task_State);
+                  goto Done;
+               elsif Groups (Index).Live /= 0 then
+                  for Control of Groups (Index).Threads loop
+                     if Control.State = Runnable and then Can_Donate (Control.Context.all) then
+                        Donate (Control.Context.all);
+                        goto Done;
+                     end if;
+                  end loop;
+               end if;
+            end;
+         end loop;
+      end if;
+      <<Done>>
+      Locks.Release (Guard);
+   end Balance_Ready;
+
+   procedure Resume_IO (Plan : in out Run_Plan; Task_State : in out Thread;
+                        Result : out Status; Resident : Boolean) is
+      Request : IO_Call renames Task_State.IO_Request;
+   begin
+      Result := Corrupt;
+      if Request.Phase /= Ready or else Task_State.Id /= Request.Caller then return; end if;
+      Result := Success;
+      if Task_State.Owner = 0 then Process.Table.Wake (Processes, Task_State.Id, Result); end if;
+      if Result = Success then Fair.Enqueue (Plan.Queue, Fair.Weight_Unit, 1, Task_State.Entity, Result); end if;
+      if Result /= Success then return; end if;
+      if Request.Operation = Load_Process and then Request.Reply.Error = Success then
+         Enqueue_Child (Plan, Process.PID (Request.Reply.Value), Request.Address, Request.Reply.Error, Resident);
+      end if;
+      HAL.Context.Set_User_Return (Raw.Number (Task_State.Frame'Address), Encode (Request.Reply));
+      Request.Phase := Vacant;
+      if Result = Success and then Request.Reply.Error = Unsupported and then Request.Operation = Edit_Metadata and then
+        This_CPU /= State.CPUs.Bootstrap then Remote_Edit_Unsupported := True; end if;
+      if Result = Success and then Request.Reply.Error = Success then
+         if Request.Operation = Open_File and then Request.IRQ_Completed then
+            Open_Wakes := Open_Wakes + 1;
+         elsif Request.Operation = Read_Data and then Request.IRQ_Completed then
+            if This_CPU = State.CPUs.Bootstrap then Local_Read_Resumes := Local_Read_Resumes + 1;
+            else Remote_Read_Resumes := Remote_Read_Resumes + 1; end if;
+         elsif Request.Operation = Write_Data and then Request.Reply.Value /= 0 and then Request.IRQ_Completed then
+            HAL.Console.Line ("AXIOM:VFS:IRQ-WRITE:PASS");
+         elsif Request.Operation = Edit_Metadata and then Request.IRQ_Completed then
+            HAL.Console.Line ("AXIOM:VFS:IRQ-EDIT:PASS");
+            if This_CPU /= State.CPUs.Bootstrap then Remote_Edit_Resumes := Remote_Edit_Resumes + 1; end if;
+         end if;
+      end if;
+   end Resume_IO;
+
+   procedure Cancel_IO is
+      Buffer : Bytes (0 .. Block.Max_Request_Bytes - 1);
+      Ignored : Status;
+      procedure Cancel (Task_State : in out Thread) is
+         Request : IO_Call renames Task_State.IO_Request;
+         Slot, Index : Natural;
+      begin
+         if Request.Phase = Ready and then Request.Operation = Load_Process and then Request.Reply.Error = Success then
+            Abort_Process (Process.PID (Request.Reply.Value));
+         end if;
+         if Request.Phase in Preparing | Queued | In_Flight and then Request.Operation in Read_Data | Write_Data then
+            Slot := Process.Table.Resolve (Processes, Request.Caller);
+            if Slot /= 0 then
+               Index := IO.Handles.Resolve (Processes.Entries (Slot).Handles, Request.Handle);
+               if Index /= 0 then Processes.Entries (Slot).Handles.Entries (Index).IO_Pending := False; end if;
+            end if;
+         end if;
+         Request.Phase := Vacant;
+         Task_State.Next_IO := null;
+      end Cancel;
+   begin
+      for Ticket of Worker.Tickets loop
+         if Ticket /= Block.Invalid_Ticket then
+            loop
+               Block.Collect (Ticket, Buffer, Ignored);
+               exit when Ignored /= Would_Block;
+               HAL.CPU.Pause;
+            end loop;
+            Ticket := Block.Invalid_Ticket;
+         end if;
+      end loop;
+      if Worker.Active then
+         Worker.Abort_Requested := True;
+         Continue_IO;
+         if Worker.Active then HAL.Console.Panic ("VFS continuation did not cancel"); end if;
+      end if;
+      for CPU in SMP.CPU_Index loop
+         CPUs (CPU).Ready_IO_Head := null;
+         CPUs (CPU).Ready_IO_Tail := null;
+         for Task_State of Plans (CPU).Threads loop Cancel (Task_State); end loop;
+      end loop;
+      for Group of Groups loop
+         for Task_State of Group.Workers loop Cancel (Task_State); end loop;
+      end loop;
+      for Task_State of Children loop Cancel (Task_State); end loop;
+      IO_Head := null; IO_Tail := null; IO_Owner := null;
+   end Cancel_IO;
+
+   procedure Run_Scheduler (CPU : SMP.CPU_Index; Participants : U64; Result : out Status;
+                            Resident : Boolean; Ready : access procedure := null) is
+      Local : CPU_State renames CPUs (CPU);
+      Plan : Run_Plan renames Plans (CPU);
+      Entity : Fair.Entity_Id;
+      Value, Root, Entry_Point, Stack, Argument : U64;
+      Slot : Natural;
+      Code : U32;
+      Initial_Count : U32;
+      pragma Unreferenced (Initial_Count);
+      First, Progress_Since, Last_IO, Current_IO : U64;
+      Group_Running, Serving_IO : Boolean;
+      Blocked_IO : Natural := 0;
+      Bootstrap_CPU : constant SMP.CPU_Index := State.CPUs.Bootstrap;
+      Bootstrap : constant Boolean := CPU = Bootstrap_CPU;
+      Give_Peer_Turn : Boolean := False;
+      Announced : Boolean := False;
+      Ran_Fiber : Boolean;
+      Yielded : Fair.Entity_Id := Fair.No_Entity;
+      Selected : Thread_Access;
+      procedure Start_Balance_Probe (Phase : Balance_Phase) is
+         Probe : Process.PID;
+         Base : constant U64 := 2 ** 31 + (if Phase = Idle_Target then 0 else 3);
+         Count : constant Positive := (if Phase = Idle_Target then 2 else Serving_CPUs + 2);
+      begin
+         Balance_Probe := Phase;
+         Balance_Probe_Exits := 0;
+         for Copy in 1 .. Count loop
+            Load (Saved_Info, "/bin/init", Probe, Result);
+            exit when Result /= Success;
+            Enqueue_Child (Plan, Probe, Base + U64 (Copy), Result, Resident => True,
+                           On_CPU => (if Phase = Idle_Target or else Copy <= 3 then Bootstrap_CPU else Copy - 3));
+            exit when Result /= Success;
+         end loop;
+      end Start_Balance_Probe;
+      procedure Wake_Parent (Task_State : in out Thread) is
+         Child : constant Process.PID := Task_State.Waiting_Child;
+         Exit_Code : U32;
+         Wait_Result : Status;
+      begin
+         if Child = Process.Kernel_PID then return; end if;
+         Process.Table.Wait (Processes, Task_State.Id, Child, Exit_Code, Wait_Result);
+         if Wait_Result = Would_Block then return; end if;
+         Task_State.Waiting_Child := Process.Kernel_PID;
+         HAL.Context.Set_User_Return (Raw.Number (Task_State.Frame'Address), Encode ((U64 (Exit_Code), Wait_Result)));
+         if Task_State.Owner = 0 then Process.Table.Wake (Processes, Task_State.Id, Result); end if;
+         if Result = Success then Fair.Enqueue (Plan.Queue, Fair.Weight_Unit, 1, Task_State.Entity, Result); end if;
+         if Result = Success and then Wait_Result = Success then Plan.Child_Wait_Resumed := True; end if;
+      end Wake_Parent;
+   begin
+      if This_CPU /= CPU then Result := Corrupt; return; end if;
+      if Participants > 1 then
+         First := HAL.Clock.Now;
+         Initial_Count := HAL.CPU.Fetch_Add (Raw.Number (Ready_CPUs'Address), 1);
+         while U64 (Ready_CPUs) < Participants loop
+            if HAL.Clock.Now - First >= 5_000_000 then Result := Timed_Out; return; end if;
+            HAL.CPU.Pause;
+         end loop;
+         HAL.CPU.Fence;
+      end if;
+      Result := Success;
+      Progress_Since := HAL.Clock.Now;
+      Last_IO := IO_Progress;
+      while Result = Success loop
+         if not Resident then
+            Current_IO := IO_Progress;
+            if Current_IO /= Last_IO then
+               Last_IO := Current_IO;
+               Progress_Since := HAL.Clock.Now;
+            elsif HAL.Clock.Now - Progress_Since >= 30_000_000 then
+               Locks.Acquire (Guard);
+               HAL.Console.Put ("user scheduler stalled: CPU="); HAL.Console.Hex (U64 (CPU));
+               HAL.Console.Put (" I/O completions="); HAL.Console.Hex (Last_IO); HAL.Console.Line ("");
+               Locks.Release (Guard);
+               Result := Timed_Out;
+               exit;
+            end if;
+         end if;
+         Ran_Fiber := Resident and then Fibers.Run_One (CPU);
+         if Local.Pending_Admissions /= 0 then
+            Locks.Acquire (Guard);
+            for Task_State of Children loop
+               if Task_State.CPU = CPU and then Task_State.Pending_Admission then
+                  Fair.Enqueue (Plan.Queue, Fair.Weight_Unit, 1, Task_State.Entity, Result,
+                                Credit => Task_State.Admission_Credit);
+                  exit when Result /= Success;
+                  Task_State.Pending_Admission := False;
+                  Local.Pending_Admissions := Local.Pending_Admissions - 1;
+               end if;
+            end loop;
+            if Result = Success and then Local.Pending_Admissions /= 0 then
+               for Group of Groups loop
+                  if Group.Live /= 0 then
+                     for Control of Group.Threads loop
+                        if Control.State = Runnable and then Control.Context.CPU = CPU and then
+                          Control.Context.Pending_Admission then
+                           declare Task_State : Thread renames Control.Context.all;
+                           begin
+                              Fair.Enqueue (Plan.Queue, Fair.Weight_Unit, 1, Task_State.Entity, Result,
+                                            Credit => Task_State.Admission_Credit);
+                              exit when Result /= Success;
+                              Task_State.Pending_Admission := False;
+                              Local.Pending_Admissions := Local.Pending_Admissions - 1;
+                           end;
+                        end if;
+                     end loop;
+                  end if;
+                  exit when Result /= Success;
+               end loop;
+            end if;
+            Local.Runnable_Count := Fair.Count (Plan.Queue);
+            Locks.Release (Guard);
+            exit when Result /= Success;
+         end if;
+         if Bootstrap and then not Give_Peer_Turn and then (IO_Owner /= null or else IO_Head /= null) and then
+           not (Plan.Check_Read and then not IO_Overlap and then Blocked_IO = 1 and then Fair.Count (Plan.Queue) /= 0)
+         then
+            HAL.Interrupts.Block_Wait_Window;
+            Locks.Acquire (Guard);
+            Service_IO (Result);
+            Locks.Release (Guard);
+            exit when Result /= Success;
+         end if;
+         if Local.Ready_IO_Head /= null then
+            Locks.Acquire (Guard);
+            while Local.Ready_IO_Head /= null loop
+               Selected := Local.Ready_IO_Head;
+               Local.Ready_IO_Head := Selected.Next_IO;
+               if Local.Ready_IO_Head = null then Local.Ready_IO_Tail := null; end if;
+               Selected.Next_IO := null;
+               if Blocked_IO = 0 then Result := Corrupt; exit; end if;
+               Blocked_IO := Blocked_IO - 1;
+               Resume_IO (Plan, Selected.all, Result, Resident);
+               exit when Result /= Success;
+            end loop;
+            Locks.Release (Guard);
+         end if;
+         Serving_IO := Bootstrap and then (IO_Owner /= null or else IO_Head /= null);
+         exit when Result /= Success;
+         Give_Peer_Turn := False;
+         if not Plan.Shared then
+            Locks.Acquire (Guard);
+            for Task_State of Plan.Threads loop
+               Wake_Parent (Task_State);
+               exit when Result /= Success;
+            end loop;
+            if Result = Success then
+               for Task_State of Children loop
+                  if Task_State.CPU = CPU and then Task_State.Owner = 0 then Wake_Parent (Task_State); end if;
+                  exit when Result /= Success;
+               end loop;
+            end if;
+            Locks.Release (Guard);
+            exit when Result /= Success;
+         end if;
+         if Plan.Shared or else Resident then
+            Locks.Acquire (Guard);
+            for Group of Groups loop
+               if Group.Live /= 0 then
+                  for Id in 1 .. Group.Limit loop
+                     declare
+                        Control : Thread_Control renames Group.Threads (Id);
+                     begin
+                        if Control.State in Pending | Runnable and then Control.Context.CPU = CPU then
+                           declare
+                              Task_State : Thread renames Control.Context.all;
+                              Lock_Granted : constant Boolean := Task_State.Waiting_For /= 0 and then
+                                Group.Mutexes (Task_State.Waiting_For).Owner = Id;
+                              Join_Ready : constant Boolean := Task_State.Joining /= 0 and then
+                                Group.Threads (Task_State.Joining).State = Finished;
+                           begin
+                              Wake_Parent (Task_State);
+                              exit when Result /= Success;
+                              if Control.State = Pending or else Lock_Granted or else Join_Ready then
+                                 Fair.Enqueue (Plan.Queue, Fair.Weight_Unit, 1, Task_State.Entity, Result);
+                                 exit when Result /= Success;
+                                 Control.State := Runnable;
+                                 Task_State.Waiting_For := 0;
+                                 if Join_Ready then
+                                    HAL.Context.Set_User_Return (Raw.Number (Task_State.Frame'Address),
+                                      U64 (Group.Threads (Task_State.Joining).Code));
+                                    Group.Threads (Task_State.Joining).State := Collected;
+                                    Control.Join_Target := 0;
+                                    Task_State.Joining := 0;
+                                 end if;
+                              end if;
+                           end;
+                        end if;
+                     end;
+                  end loop;
+               end if;
+               exit when Result /= Success;
+            end loop;
+            Group_Running := Plan.Shared and then Groups (Plan.Probe_Group).Live /= 0;
+            Locks.Release (Guard);
+            exit when Result /= Success;
+            if Fair.Count (Plan.Queue) = 0 and then Group_Running and then Blocked_IO = 0 and then not Serving_IO then
+               Idle_Until_Interrupt;
+               goto Next_Round;
+            end if;
+         end if;
+         if Resident then
+            Balance_Ready (CPU, Yielded, Result);
+            exit when Result /= Success;
+         end if;
+         if Fair.Count (Plan.Queue) = 0 and then (Blocked_IO /= 0 or else Serving_IO) then
+            if not Ran_Fiber and then Local.Ready_IO_Head = null and then
+              (not Bootstrap or else
+               (if IO_Owner = null then IO_Head = null else not IO_Ready)) then
+               Idle_Until_Interrupt;
+            end if;
+            goto Next_Round;
+         end if;
+         if Fair.Count (Plan.Queue) = 0 then
+            exit when not Resident;
+            if Ready /= null and then not Announced and then Residents = 0 then
+               Locks.Acquire (Guard);
+               if Resident_Exit /= 0 or else (Serving_CPUs > 1 and then not Resident_Remote_Completed) then
+                  HAL.Console.Put ("resident init exit code="); HAL.Console.Hex (U64 (Resident_Exit));
+                  HAL.Console.Panic ("resident process lifecycle");
+               end if;
+               if not Resident_Fiber_Interleaved or else State.Pages.Available /= Resident_Free_Pages then
+                  HAL.Console.Panic ("resident mixed scheduling or page reclamation");
+               end if;
+               if Serving_CPUs > 1 then
+                  case Balance_Probe is
+                     when Not_Started =>
+                        Start_Balance_Probe (Idle_Target);
+                        Locks.Release (Guard);
+                        goto Next_Round;
+                     when Idle_Target =>
+                        if not Balance_Probe_Moved or else Balance_Probe_Exits /= 2 then
+                           HAL.Console.Panic ("resident automatic balance probe");
+                        end if;
+                        HAL.Console.Line ("AXIOM:SCHED:BALANCE:PASS");
+                        Start_Balance_Probe (Busy_Target);
+                        Locks.Release (Guard);
+                        goto Next_Round;
+                     when Busy_Target =>
+                        if not Busy_Donation or else Balance_Probe_Exits /= Serving_CPUs + 2 then
+                           HAL.Console.Panic ("resident nonempty queue balance probe");
+                        end if;
+                        HAL.Console.Line ("AXIOM:SCHED:BALANCE-BUSY:PASS");
+                  end case;
+               end if;
+               HAL.Console.Line ("AXIOM:SCHED:MIXED:PASS");
+               HAL.Console.Line ("AXIOM:SCHED:RESIDENT:PASS");
+               if Serving_CPUs > 1 then HAL.Console.Line ("AXIOM:SCHED:REMOTE-SPAWN:PASS"); end if;
+               Locks.Release (Guard);
+               Announced := True;
+               Ready.all;
+            end if;
+            if not Ran_Fiber and then Local.Pending_Admissions = 0 then Idle_Until_Interrupt; end if;
+            goto Next_Round;
+         end if;
+         Fair.Pick (Plan.Queue, Entity, Result, Yield_Running => Yielded /= Fair.No_Entity);
+         exit when Result /= Success;
+         if Yielded /= Fair.No_Entity and then Yielded /= Entity then Plan.Yield_Switched := True; end if;
+         Yielded := Fair.No_Entity;
+         Locks.Acquire (Guard);
+         Selected := Pick_Thread (CPU, Entity);
+         Locks.Release (Guard);
+         if Selected = null then Result := Corrupt; exit; end if;
+         declare Task_State : Thread renames Selected.all;
+            Is_Child : constant Boolean := Selected /= Plan.Threads (1)'Access and then
+              Selected /= Plan.Threads (2)'Access and then not Plan.Shared;
+            begin
+               Local.Current := Task_State.Id;
+               Locks.Acquire (Guard);
+               Slot := Process.Table.Resolve (Processes, Local.Current);
+               if Task_State.Owner /= 0 then
+                  Result := (if Slot /= 0 and then Processes.Entries (Slot).State = Process.Running then Success else Corrupt);
+               else Process.Table.Start (Processes, Local.Current, Result); end if;
+               if Result = Success then
+                  Root := Processes.Entries (Slot).Hardware_Root;
+                  Entry_Point := (if Task_State.Owner /= 0 then Groups (Slot).Threads (Task_State.Owner).Entry_Point
+                                  else Processes.Entries (Slot).Entry_Point);
+                  Argument := (if Task_State.Owner /= 0 or else Is_Child then Task_State.Argument
+                               elsif Selected = Plan.Threads (2)'Access then 1 else 0);
+                  Stack := (if Task_State.Owner /= 0 then Task_State.Stack else Processes.Entries (Slot).Stack_Top);
+                  Local.Active_Root := Root;
+               end if;
+               Locks.Release (Guard);
+               exit when Result /= Success;
+               Local.Faulted := False; Local.Fault_Address := 0;
+               Local.Resident_Run := Resident;
+               Local.Shared_Run := Task_State.Owner /= 0; Local.Thread_Exited := False;
+               Local.Wait_Mutex := 0; Local.Wait_Thread := 0; Local.Wait_IO := False;
+               Local.Wait_Child := Process.Kernel_PID;
+               Local.Yielding := False;
+               Local.Move_To := No_CPU;
+               Local.Current_Thread := Task_State.Owner;
+               Local.Current_Task := Selected;
+               Local.Active_Frame := Raw.Number (Task_State.Frame'Address);
+               HAL.Context.Restore_Extended (Raw.Number (Task_State.Extended'Address));
+               HAL.MMU.Activate (Root);
+               if not (Plan.Shared and then CPU = 1 and then Task_State.Owner = Plan.Copies + 1 and then
+                       Local.Shootdown_Count = 0) then
+                  HAL.Timer.Arm;
+               end if;
+               if Resident and then Bootstrap then Resident_User_Dispatched := True; end if;
+               Value := HAL.Context.Enter_User (Entry_Point, Stack,
+                 (if Task_State.Saved then Local.Active_Frame else 0), Argument);
+               if Plan.Check_Read and then Blocked_IO /= 0 and then Argument = 1 then Read_Peer_Ran := True; end if;
+               HAL.Timer.Stop;
+               if Local.Active_Root /= 0 then Leave_Root (Local); end if;
+               HAL.Context.Save_Extended (Raw.Number (Task_State.Extended'Address));
+               Local.Active_Frame := 0;
+               Local.Current := Process.Kernel_PID;
+               Local.Current_Task := null;
+               Local.Shared_Run := False;
+               Local.Resident_Run := False;
+               if Value = HAL.Context.Parked and then Local.Yielding then
+                  Task_State.Saved := True;
+                  Yielded := Entity;
+                  if Task_State.Owner = 0 then
+                     Locks.Acquire (Guard);
+                     Process.Table.Preempt (Processes, Task_State.Id, Result);
+                     Locks.Release (Guard);
+                  end if;
+                  goto Next_Round;
+               end if;
+               if Value = HAL.Context.Parked and then Local.Wait_Child /= Process.Kernel_PID then
+                  Task_State.Saved := True;
+                  Task_State.Waiting_Child := Local.Wait_Child;
+                  if Task_State.Owner = 0 then
+                     Locks.Acquire (Guard);
+                     Process.Table.Block (Processes, Task_State.Id, Result);
+                     Locks.Release (Guard);
+                  end if;
+                  if Result = Success then Fair.Remove (Plan.Queue, Entity, Result); end if;
+                  Task_State.Entity := Fair.No_Entity;
+                  goto Next_Round;
+               end if;
+               if Value = HAL.Context.Parked and then Local.Wait_IO then
+                  Task_State.Saved := True;
+                  Blocked_IO := Blocked_IO + 1;
+                  if Plan.Check_Read and then Blocked_IO > 1 then IO_Overlap := True; end if;
+                  Fair.Remove (Plan.Queue, Entity, Result);
+                  Task_State.Entity := Fair.No_Entity;
+                  if Result = Success then
+                     Locks.Acquire (Guard);
+                     if Task_State.Owner = 0 then Process.Table.Block (Processes, Task_State.Id, Result); end if;
+                     if Result = Success then
+                        Queue_IO (Selected, CPU);
+                        if Bootstrap then Service_IO (Result); end if;
+                     end if;
+                     Locks.Release (Guard);
+                     if Result = Success then Kick (State.CPUs.Bootstrap); end if;
+                  end if;
+                  Give_Peer_Turn := Plan.Check_Read and then Fair.Count (Plan.Queue) /= 0;
+                  goto Next_Round;
+               end if;
+               if Task_State.Owner /= 0 then
+                  declare
+                     Group : Thread_Group renames Groups (Slot);
+                     Control : Thread_Control renames Group.Threads (Task_State.Owner);
+                  begin
+                  if Local.Thread_Exited or else Local.Faulted then
+                     Locks.Acquire (Guard);
+                     Control.State := Finished;
+                     Control.Code := U32 (Value);
+                     Group.Live := Group.Live - 1;
+                     if Task_State.Owner = 1 then Group.Main_Code := U32 (Value); end if;
+                     if Resident and then Group.Live = 0 then
+                        Process.Table.Exit_Process (Processes, Task_State.Id, State.Files, Group.Main_Code, Result);
+                        Locks.Release (Guard);
+                        if Result /= Success then exit; end if;
+                        goto Process_Exited;
+                     end if;
+                     Fair.Remove (Plan.Queue, Entity, Result);
+                     Task_State.Entity := Fair.No_Entity;
+                     if Resident then
+                        Local.Assigned := Local.Assigned - 1;
+                        if Result = Success then
+                           if not Quiesce (Root) then Result := Timed_Out;
+                           else
+                              Memory.Spaces.Release_Stack (State.Pages, Processes.Entries (Slot).Space, Root,
+                                                           Task_State.Stack - Stack_Size, Stack_Size, Result);
+                           end if;
+                        end if;
+                     end if;
+                     if Control.Joiner /= 0 then Kick (Group.Threads (Control.Joiner).Context.CPU); end if;
+                     Locks.Release (Guard);
+                     if not Resident and then Task_State.Owner = 1 and then (Local.Faulted or else Value /= 0) then
+                        HAL.Console.Put ("shared user exit code="); HAL.Console.Hex (Value); HAL.Console.Line ("");
+                        Result := Corrupt;
+                     end if;
+                  elsif not Local.Faulted and then not Local.Thread_Exited and then Value = HAL.Context.Parked then
+                     Task_State.Saved := True;
+                     Task_State.Waiting_For := Local.Wait_Mutex;
+                     Task_State.Joining := Local.Wait_Thread;
+                     Fair.Remove (Plan.Queue, Entity, Result);
+                     Task_State.Entity := Fair.No_Entity;
+                     if Result = Success and then Local.Move_To /= No_CPU then
+                        Locks.Acquire (Guard);
+                        HAL.Context.Set_User_Return (Raw.Number (Task_State.Frame'Address), U64 (Local.Move_To));
+                        Task_State.CPU := Local.Move_To;
+                        Task_State.Migrated_At := HAL.Clock.Now;
+                        Group.Migrations := Group.Migrations + 1;
+                        if Resident then
+                           Task_State.Pending_Admission := True;
+                           Task_State.Admission_Credit := 0;
+                           CPUs (Local.Move_To).Pending_Admissions := CPUs (Local.Move_To).Pending_Admissions + 1;
+                           Local.Assigned := Local.Assigned - 1;
+                           CPUs (Local.Move_To).Assigned := CPUs (Local.Move_To).Assigned + 1;
+                        else
+                           Control.State := Pending;
+                        end if;
+                        Locks.Release (Guard);
+                        Kick (Local.Move_To);
+                     end if;
+                  elsif not Local.Faulted and then not Local.Thread_Exited and then
+                    Value in HAL.Context.Preempted | HAL.Context.Device_Ready then
+                     Task_State.Saved := True;
+                     if Value = HAL.Context.Preempted then
+                        Task_State.Interrupted := True;
+                        Fair.Tick (Plan.Queue);
+                     end if;
+                  else
+                     Result := Corrupt;
+                  end if;
+                  end;
+                  goto Next_Round;
+               end if;
+               <<Process_Exited>>
+               Locks.Acquire (Guard);
+               if Processes.Entries (Slot).State = Process.Zombie then
+                  Code := Processes.Entries (Slot).Exit_Code;
+                  Reparent_Children (Task_State.Id);
+                  if Is_Child and then Processes.Entries (Slot).Parent /= Process.Kernel_PID then
+                     Release_Process_Memory (Task_State.Id);
+                     if Resident then
+                        declare
+                           Parent : constant Process.PID := Processes.Entries (Slot).Parent;
+                           Parent_Slot : constant Natural := Process.Table.Resolve (Processes, Parent);
+                        begin
+                           if Parent_Slot /= 0 and then Children (Parent_Slot).Id = Parent then
+                              if Parent = Resident_Entry and then Code = 73 and then Children (Parent_Slot).CPU /= CPU then
+                                 Resident_Remote_Completed := True;
+                              end if;
+                              Kick (Children (Parent_Slot).CPU);
+                              if Groups (Parent_Slot).Live /= 0 then
+                                 for Control of Groups (Parent_Slot).Threads loop
+                                    if Control.State in Pending | Runnable then Kick (Control.Context.CPU); end if;
+                                 end loop;
+                              end if;
+                           end if;
+                        end;
+                     end if;
+                  else
+                     Reap (Task_State.Id, Code);
+                  end if;
+                  if Resident then
+                     if Task_State.Id = Resident_Entry then Resident_Exit := Code; end if;
+                     if not Announced and then
+                       ((Balance_Probe = Idle_Target and then Task_State.Argument in 2 ** 31 + 1 .. 2 ** 31 + 2) or else
+                        (Balance_Probe = Busy_Target and then Task_State.Argument in 2 ** 31 + 4 .. 2 ** 31 + 9))
+                     then
+                        if Code = U32 (Task_State.Argument) then
+                           Balance_Probe_Exits := Balance_Probe_Exits + 1;
+                           if Balance_Probe = Idle_Target and then not Bootstrap then Balance_Probe_Moved := True; end if;
+                        end if;
+                     end if;
+                     Local.Assigned := Local.Assigned - 1;
+                     Residents := Residents - 1;
+                  end if;
+                  Task_State.Waiting_Child := Process.Kernel_PID;
+                  Task_State.Id := Process.Kernel_PID;
+                  Fair.Remove (Plan.Queue, Entity, Result);
+                  Task_State.Entity := Fair.No_Entity;
+                  if not Is_Child and then (Local.Faulted /= Plan.Expect_Fault or else
+                    (not Plan.Expect_Fault and then (Value /= 0 or else Code /= 0)) or else
+                    (Plan.Expect_Fault and then (Code /= 128 or else Local.Fault_Address /= Plan.Expected_Address)))
+                  then
+                     HAL.Console.Put ("user exit code="); HAL.Console.Hex (U64 (Code)); HAL.Console.Line ("");
+                     Result := Corrupt;
+                  end if;
+               elsif Value in HAL.Context.Preempted | HAL.Context.Device_Ready then
+                  Task_State.Saved := True;
+                  Process.Table.Preempt (Processes, Task_State.Id, Result);
+                  if Value = HAL.Context.Preempted then
+                     Task_State.Interrupted := True;
+                     Fair.Tick (Plan.Queue);
+                  end if;
+               else
+                  Result := Corrupt;
+               end if;
+               Locks.Release (Guard);
+         end;
+         <<Next_Round>>
+         null;
+      end loop;
+      if Plan.Shared and then Result /= Success then
+         Locks.Acquire (Guard);
+         HAL.Console.Put ("shared scheduler CPU="); HAL.Console.Hex (U64 (CPU));
+         HAL.Console.Put (" status="); HAL.Console.Hex (U64 (Status'Pos (Result))); HAL.Console.Line ("");
+         Locks.Release (Guard);
+      end if;
+      for Index in 1 .. Plan.Copies loop
+         if not Plan.Shared and then Plan.Copies > 1 and then not Plan.Check_Read and then
+           not Plan.Threads (Index).Interrupted and then
+           Result = Success then
+            Result := Corrupt;
+         end if;
+      end loop;
+   end Run_Scheduler;
+
+   procedure Run_Plan_On_CPU (CPU : SMP.CPU_Index; Participants : U64; Result : out Status) is
+   begin
+      Run_Scheduler (CPU, Participants, Result, Resident => False);
+   end Run_Plan_On_CPU;
+
+   procedure Run_Resident_Peer (CPU : SMP.CPU_Index; Participants : U64; Result : out Status) is
+   begin
+      Run_Scheduler (CPU, Participants, Result, Resident => True);
+      HAL.Console.Panic ("resident peer scheduler stopped: " & Status'Image (Result));
+   end Run_Resident_Peer;
+
+   procedure Execute (Info : Boot.Protocol.Boot_Info; Path : String;
+                       Expect_Fault : Boolean; Result : out Status;
+                       Expected_Address : U64 := 0; Copies : Positive := 1;
+                       Participants : Positive := 1; Shared : Boolean := False; Check_Read : Boolean := False;
+                       May_Edit_Files : Boolean := False; Check_Child_Wait : Boolean := False) is
+      Jobs : array (SMP.CPU_Index) of SMP.Work.Ticket := (others => SMP.Work.Invalid_Ticket);
+      Available : constant Natural := State.Pages.Available;
+      Started : Boolean := False;
+      Peer_Result : Status;
+      Group : Process.PID := Process.Kernel_PID;
+      Results, Test_Cell : U64;
+      Slot : Natural;
+      Rights : Memory.Virtual.Permissions;
+      use type SMP.Work.Ticket;
+   begin
+      Ready_CPUs := 0;
+      Result := Success;
+      if Check_Read then
+         Open_Wakes := 0; Read_Wakes := 0; Local_Read_Resumes := 0;
+         Read_Batches := 0;
+         Read_Peer_Ran := False; IO_Overlap := False;
+      end if;
+      if Shared then
+         Remote_Read_Resumes := 0;
+         Remote_Edit_Resumes := 0;
+         Remote_Edit_Unsupported := False;
+         Load (Info, Path, Group, Result, Participants * Copies, May_Edit_Files);
+         if Result = Success then
+            Process.Table.Start (Processes, Group, Result);
+            Slot := Process.Table.Resolve (Processes, Group);
+            declare Control : Thread_Group renames Groups (Slot);
+            begin
+               Control.Threads := (others => (others => <>));
+               Control.Mutexes := (others => (others => <>));
+               Control.Limit := Participants * Copies;
+               Control.CPU_Count := Participants;
+               Control.Live := 1;
+               Control.Resident := False;
+               Control.Parks := 0;
+               Control.Joins := 0;
+               Control.Migrations := 0;
+               Reset_Context (Children (Slot), Group, State.CPUs.Bootstrap, 1, 0);
+               Children (Slot).Stack := Stack_Top (0);
+               Control.Threads (1) := (State => Pending, Context => Children (Slot)'Access,
+                                      Entry_Point => Processes.Entries (Slot).Entry_Point, others => <>);
+            end;
+            if Result = Success and then May_Edit_Files then
+               HAL.MMU.Query_Page (Processes.Entries (Slot).Hardware_Root,
+                                   Thread_Probe.Results_Page, Results, Rights, Result);
+               if Result = Success then Raw.Store64 (Results + Thread_Probe.Edit_Slot * 8, 1); end if;
+            end if;
+         end if;
+      end if;
+      for CPU in 0 .. Participants - 1 loop
+         exit when Result /= Success;
+         Fair.Initialize (Plans (CPU).Queue);
+         Plans (CPU).Expect_Fault := Expect_Fault;
+         Plans (CPU).Expected_Address := Expected_Address;
+         Plans (CPU).Copies := Copies;
+         Plans (CPU).Yield_Switched := False;
+         Plans (CPU).Child_Wait_Resumed := False;
+         Plans (CPU).Shared := Shared;
+         Plans (CPU).Probe_Group := (if Shared then Slot else 0);
+         Plans (CPU).Check_Read := Check_Read;
+         if not Shared then
+            for Task_State of Plans (CPU).Threads (1 .. Copies) loop
+               declare Id : Process.PID;
+               begin
+                  Load (Info, Path, Id, Result, May_Edit_Files => May_Edit_Files);
+                  if Result = Success then
+                     Reset_Context (Task_State, Id, CPU, 0, 0);
+                     Fair.Enqueue (Plans (CPU).Queue, Fair.Weight_Unit, 1, Task_State.Entity, Result);
+                  end if;
+               end;
+               exit when Result /= Success;
+            end loop;
+         end if;
+         exit when Result /= Success;
+      end loop;
+      if Result = Success then
+         for CPU in 1 .. Participants - 1 loop
+            SMP.Work.Submit (CPU, Run_Plan_On_CPU'Access, U64 (Participants), Jobs (CPU), Result);
+            Started := True;
+            exit when Result /= Success;
+         end loop;
+         if Result = Success then Run_Plan_On_CPU (State.CPUs.Bootstrap, U64 (Participants), Result); end if;
+         for CPU in 1 .. Participants - 1 loop
+            if Jobs (CPU) /= SMP.Work.Invalid_Ticket then
+               SMP.Work.Wait (Jobs (CPU), 30_000_000, Peer_Result);
+               if Peer_Result = Timed_Out then HAL.Console.Panic ("SMP user scheduler deadline"); end if;
+               if Result = Success then Result := Peer_Result; end if;
+            end if;
+         end loop;
+      end if;
+      if Check_Read and then Result = Success and then
+        (Open_Wakes = 0 or else Local_Read_Resumes /= Copies or else
+         Read_Batches = 0 or else not Read_Peer_Ran or else not IO_Overlap) then
+         HAL.Console.Put ("VFS probe open="); HAL.Console.Hex (U64 (Open_Wakes));
+         HAL.Console.Put (" read="); HAL.Console.Hex (U64 (Read_Wakes));
+         HAL.Console.Put (" read resumes="); HAL.Console.Hex (U64 (Local_Read_Resumes));
+         HAL.Console.Put (" read batches="); HAL.Console.Hex (U64 (Read_Batches));
+         HAL.Console.Line (if Read_Peer_Ran then " peer ran" else " peer did not run");
+         if not IO_Overlap then HAL.Console.Line ("no simultaneous same-CPU I/O waiters"); end if;
+         Result := Corrupt;
+      end if;
+      if Result /= Success then Cancel_IO; end if;
+      if Result = Success and then Check_Child_Wait then
+         if Plans (State.CPUs.Bootstrap).Child_Wait_Resumed then
+            HAL.Console.Line ("AXIOM:USER:PROCESS-WAIT:PASS");
+         else
+            Result := Corrupt;
+         end if;
+      end if;
+      if Shared and then Result = Success then
+         if Participants > 1 and then Block.Interrupts_Enabled and then Remote_Read_Resumes = 0 then
+            HAL.Console.Line ("missing remote VFS completion");
+            Result := Corrupt;
+         end if;
+         if May_Edit_Files and then not Remote_Edit_Unsupported then
+            if Remote_Edit_Resumes /= 3 then
+               HAL.Console.Line ("missing remote VFS metadata completion");
+               Result := Corrupt;
+            else
+               HAL.Console.Line ("AXIOM:VFS:IRQ-EDIT-REMOTE:PASS");
+            end if;
+         end if;
+      end if;
+      if Shared and then Result = Success then
+         Slot := Process.Table.Resolve (Processes, Group);
+         if not Plans (State.CPUs.Bootstrap).Yield_Switched or else Groups (Slot).Parks = 0 or else
+           Groups (Slot).Joins = 0 or else Groups (Slot).Migrations < Participants - 1 then
+            HAL.Console.Line ("missing shared thread lifecycle event");
+            Result := Corrupt;
+         else
+            HAL.MMU.Query_Page (Processes.Entries (Slot).Hardware_Root,
+                                Thread_Probe.Test_Mapping, Test_Cell, Rights, Result);
+            if Result = Success and then Raw.Load64 (Test_Cell) /= U64 (Participants * Copies - 1) then
+               HAL.Console.Line ("wrong shared mutex total");
+               Result := Corrupt;
+            end if;
+         end if;
+      end if;
+      if Shared and then Result = Success then
+         HAL.MMU.Query_Page (Processes.Entries (Slot).Hardware_Root,
+                             Thread_Probe.Results_Page, Results, Rights, Result);
+         if Result = Success and then (not Rights.User or else not Rights.Writable) then Result := Corrupt; end if;
+         if Result = Success then
+            for Index in 0 .. Participants * Copies - 1 loop
+               if Raw.Load64 (Results + U64 (Index + Thread_Probe.Slots_First) * 8) /=
+                 Thread_Probe.Expected + U64 (Index) then
+                  HAL.Console.Line ("wrong shared thread result");
+                  Result := Corrupt;
+                  exit;
+               end if;
+            end loop;
+         end if;
+      end if;
+      if Group /= Process.Kernel_PID then
+         Slot := Process.Table.Resolve (Processes, Group);
+         Groups (Slot).Live := 0;
+         Children (Slot).Id := Process.Kernel_PID;
+         Children (Slot).Entity := Fair.No_Entity;
+         Abort_Process (Group);
+      end if;
+      for CPU in 0 .. Participants - 1 loop
+         for Task_State of Plans (CPU).Threads loop
+            if Task_State.Id /= Process.Kernel_PID then
+               if not Shared then
+                  Reparent_Children (Task_State.Id);
+                  Abort_Process (Task_State.Id);
+               end if;
+               Task_State.Id := Process.Kernel_PID;
+               Task_State.Entity := Fair.No_Entity;
+            end if;
+         end loop;
+      end loop;
+      if not Shared then
+         for Task_State of Children loop
+            if Task_State.Id /= Process.Kernel_PID then
+               if Result = Success then Result := Corrupt; end if;
+               Reparent_Children (Task_State.Id);
+               Abort_Process (Task_State.Id);
+               Task_State.Id := Process.Kernel_PID;
+               Task_State.Entity := Fair.No_Entity;
+               Task_State.Waiting_Child := Process.Kernel_PID;
+            end if;
+         end loop;
+      end if;
+      if State.Pages.Available /= Available then HAL.Console.Panic ("process page reclamation"); end if;
+      if Started and then Result = Success and then not Shared then HAL.Console.Line ("AXIOM:USER:SMP:PASS"); end if;
    end Execute;
 
    procedure Run (Info : Boot.Protocol.Boot_Info; Result : out Status) is
       Node : VFS.Node_Id;
       Stack : U64;
+      Job : SMP.Work.Ticket;
+      Participants : constant Positive := Natural'Max (1, Natural'Min (State.CPUs.Count, 4));
    begin
       Process.Table.Initialize (Processes);
-      Current := Process.Kernel_PID;
+      Saved_Info := Info;
+      Devices.Prepare_Entropy (Result);
+      if Result /= Success then return; end if;
       HAL.MMU.Create (State.Pages, Info, Kernel_Root, Result);
       if Result /= Success then return; end if;
       Protect_Kernel (Kernel_Root, Result);
@@ -280,12 +2644,31 @@ package body AxiomOS.Kernel.Users is
       -- VFS cache initialization has a 32 KiB bounded node temporary, in
       -- addition to syscall and filesystem frames. Do not reuse the small AP
       -- stack size for this deeper synchronous call chain.
-      Memory.Physical.Allocate (State.Pages, 64, Page_Size, Memory.Physical.Kernel, Stack, Result);
+      for CPU in 0 .. Participants - 1 loop
+         Memory.Physical.Allocate (State.Pages, 64, Page_Size, Memory.Physical.Kernel, Stack, Result);
+         if Result /= Success then return; end if;
+         CPUs (CPU).Trap_Stack := Stack + 64 * Page_Size;
+      end loop;
+      Initialize_CPU (State.CPUs.Bootstrap, 0, Result);
       if Result /= Success then return; end if;
-      HAL.Context.Initialize (Stack + 64 * Page_Size, Result);
+      HAL.Timer.Arm;
+      HAL.Clock.Delay_US (20_000);
+      HAL.Interrupts.Wait_For_Interrupt;
+      HAL.Timer.Stop;
+      HAL.Console.Line ("AXIOM:SCHED:IDLE-PENDING:PASS");
+      Drivers.Virtio_Block.Enable_Interrupts (State.CPUs.CPUs (State.CPUs.Bootstrap).Hardware_Id, Result);
+      if HAL.Interrupts.Block_Supported then
+         if Result /= Success then return; end if;
+         Memory.Physical.Allocate (State.Pages, IO_Stack_Pages, Page_Size, Memory.Physical.Kernel, IO_Stack, Result);
+         if Result /= Success then return; end if;
+         IO_Stack := IO_Stack + IO_Stack_Pages * Page_Size;
+      elsif Result /= Unsupported then
+         Result := Corrupt; return;
+      end if;
+      Devices.Check_Entropy_Interrupts (Result);
       if Result /= Success then return; end if;
-      HAL.MMU.Activate (Kernel_Root);
       HAL.Console.Line ("AXIOM:MMU:HARDWARE:PASS");
+      Check_High_Translation (Info);
       Check_Leaf_Rollback;
       VFS.Mounts.Mount_Tmpfs (State.Files, "/dev", Result);
       if Result /= Success then return; end if;
@@ -293,21 +2676,113 @@ package body AxiomOS.Kernel.Users is
       if Result /= Success then return; end if;
       VFS.Tmpfs.Create (State.Files, "/tmp/user-data", VFS.Regular, Node, Result);
       if Result /= Success then return; end if;
-      Execute (Info, "/bin/init", False, Result);
+      Execute (Info, "/bin/init", False, Result, Check_Child_Wait => Block.Interrupts_Enabled);
       if Result /= Success then return; end if;
+      if HAL.Interrupts.Block_Supported then
+         if Drivers.Virtio_Block.Interrupt_Completions = 0 then Result := Corrupt; return; end if;
+         HAL.Console.Line ("AXIOM:BLOCK:IRQ:PASS");
+         Devices.Check_Interrupt_Read (Result);
+         if Result /= Success then return; end if;
+         Execute (Info, "/bin/block-wait-probe", False, Result, Copies => 2, Check_Read => True);
+         if Result /= Success then return; end if;
+         HAL.Console.Line ("AXIOM:VFS:IRQ-OPEN:PASS");
+         HAL.Console.Line ("AXIOM:VFS:IRQ-MULTIWAIT:PASS");
+         HAL.Console.Line ("AXIOM:VFS:IRQ-READ-BATCH:PASS");
+         HAL.Console.Line ("AXIOM:VFS:IRQ-WAKE:PASS");
+         HAL.Console.Line ("AXIOM:VFS:IRQ-RESCHEDULE:PASS");
+      end if;
+      if State.Files.Root_Volume.Data_Write then
+         Execute (Info, "/bin/persist-probe", False, Result, May_Edit_Files => True);
+         if Result /= Success then return; end if;
+         HAL.Console.Line ("AXIOM:USER:PERSIST:PASS");
+      end if;
       VFS.Mounts.Unmount (State.Files, "/tmp", Result);
       if Result /= Success then return; end if;
       HAL.Console.Line ("AXIOM:USER:HANDLES:PASS");
       HAL.Console.Line ("AXIOM:USER:SYSCALL:PASS");
+      Execute (Info, "/bin/preempt-probe", False, Result, Copies => 2);
+      if Result /= Success then return; end if;
+      HAL.Console.Line ("AXIOM:USER:PREEMPT:PASS");
+      HAL.Console.Line ("AXIOM:USER:FP-CONTEXT:PASS");
+      for CPU in 1 .. Participants - 1 loop
+         SMP.Work.Submit (CPU, Initialize_CPU'Access, 0, Job, Result);
+         if Result /= Success then return; end if;
+         SMP.Work.Wait (Job, 5_000_000, Result);
+         if Result /= Success then return; end if;
+      end loop;
+      Fibers.Check (Participants, Result);
+      if Result /= Success then return; end if;
+      if Participants > 1 then
+         Execute (Info, "/bin/preempt-probe", False, Result, Copies => 2, Participants => Participants);
+         if Result /= Success then return; end if;
+      end if;
+      Execute (Info, "/bin/shared-preempt-probe", False, Result, Copies => 2,
+               Participants => Participants, Shared => True,
+               May_Edit_Files => Participants > 1 and then IO_Stack /= 0 and then State.Files.Root_Volume.Data_Write and then
+                 State.Files.Root_Volume.Kind in Storage.EXT3 | Storage.EXT4);
+      if Result /= Success then return; end if;
+      if Participants > 1 then
+         if CPUs (1).Shootdown_Count = 0 then
+            HAL.Console.Line ("missing remote TLB shootdown");
+            Result := Corrupt;
+            return;
+         end if;
+         HAL.Console.Line ("AXIOM:MMU:IPI-SHOOTDOWN:PASS");
+         HAL.Console.Line ("AXIOM:USER:MIGRATE:PASS");
+         if Block.Interrupts_Enabled then HAL.Console.Line ("AXIOM:VFS:IRQ-REMOTE:PASS"); end if;
+      end if;
+      HAL.Console.Line ("AXIOM:USER:THREADS:PASS");
+      HAL.Console.Line ("AXIOM:USER:DEMAND-SHARED:PASS");
+      HAL.Console.Line ("AXIOM:USER:YIELD:PASS");
+      HAL.Console.Line ("AXIOM:USER:THREAD-JOIN:PASS");
+      HAL.Console.Line ("AXIOM:USER:MUTEX:PASS");
       Execute (Info, "/bin/isolation-probe", True, Result, 16#100000#);
       if Result /= Success then return; end if;
       HAL.Console.Line ("AXIOM:USER:ISOLATION:PASS");
       Execute (Info, "/bin/memory-probe", True, Result, Memory.Spaces.User_First);
       if Result /= Success then return; end if;
       HAL.Console.Line ("AXIOM:USER:PROTECT:PASS");
-      Execute (Info, "/bin/unmap-probe", True, Result, Memory.Spaces.User_First);
+      Execute (Info, "/bin/unmap-probe", True, Result, Memory.Spaces.User_First + Page_Size);
       if Result /= Success then return; end if;
       HAL.Console.Line ("AXIOM:USER:UNMAP:PASS");
       HAL.Console.Line ("AXIOM:USER:RECLAIM:PASS");
+      Serving_CPUs := Participants;
    end Run;
+
+   procedure Check_Resident_Fiber (Argument : U64) is
+      pragma Unreferenced (Argument);
+   begin
+      Fibers.Yield;
+      Resident_Fiber_Interleaved := Resident_User_Dispatched;
+   end Check_Resident_Fiber;
+
+   procedure Serve (Ready : not null access procedure) is
+      Bootstrap : constant SMP.CPU_Index := State.CPUs.Bootstrap;
+      Plan : Run_Plan renames Plans (Bootstrap);
+      Job : SMP.Work.Ticket;
+      Result : Status;
+   begin
+      Resident_Free_Pages := State.Pages.Available;
+      Fibers.Start_Service (Serving_CPUs, Result);
+      if Result /= Success then HAL.Console.Panic ("resident fiber service"); end if;
+      for CPU in 0 .. Serving_CPUs - 1 loop
+         Fair.Initialize (Plans (CPU).Queue);
+         Plans (CPU).Copies := 0;
+         Plans (CPU).Shared := False;
+         Plans (CPU).Check_Read := False;
+      end loop;
+      Load (Saved_Info, "/bin/init", Resident_Entry, Result);
+      if Result /= Success then HAL.Console.Panic ("resident init load"); end if;
+      Enqueue_Child (Plan, Resident_Entry, 2 ** 31, Result, Resident => True);
+      if Result /= Success then HAL.Console.Panic ("resident init admission"); end if;
+      Fibers.Submit (Check_Resident_Fiber'Access, 0, Bootstrap, Result);
+      if Result /= Success then HAL.Console.Panic ("resident fiber admission"); end if;
+      Ready_CPUs := 0;
+      for CPU in 1 .. Serving_CPUs - 1 loop
+         SMP.Work.Submit (CPU, Run_Resident_Peer'Access, U64 (Serving_CPUs), Job, Result);
+         if Result /= Success then HAL.Console.Panic ("resident AP launch"); end if;
+      end loop;
+      Run_Scheduler (Bootstrap, U64 (Serving_CPUs), Result, Resident => True, Ready => Ready);
+      HAL.Console.Panic ("resident bootstrap scheduler stopped: " & Status'Image (Result));
+   end Serve;
 end AxiomOS.Kernel.Users;

@@ -53,6 +53,11 @@ package body Test_Sync is
       end loop;
       Ada.Text_IO.Put_Line ("PASS ticket spinlock acquire/release");
 
+      Sync.Acquire (Guard, Sync.No_Owner, S);
+      pragma Assert (S = Invalid_Argument);
+      pragma Assert (Sync.Try_Acquire (Guard, U64 (U32'Last) + 1) = Invalid_Argument);
+      Sync.Release (Guard, Sync.No_Owner, S);
+      pragma Assert (S = Permission_Denied);
       Sync.Acquire (Guard, 7, S);
       pragma Assert (S = Success);
       pragma Assert (Sync.Try_Acquire (Guard, 8) = Would_Block);

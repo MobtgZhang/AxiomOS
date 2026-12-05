@@ -38,7 +38,13 @@ package body Test_Process is
          RAM (Natural (Physical - 16#10000#) + J - Buffer'First) := Buffer (J);
       end loop;
    end Copy_Out;
-   package Calls is new Syscall.Dispatch (Copy_In, Copy_Out);
+   procedure Prepare_Buffer (Caller : Process.Process_Record; Address, Length : U64;
+                             Write : Boolean; Result : out Status) is
+   begin
+      Result := (if Memory.Virtual.Check_User (Caller.Space, Address, Length, Write)
+                 then Success else Permission_Denied);
+   end Prepare_Buffer;
+   package Calls is new Syscall.Dispatch (Copy_In, Copy_Out, Prepare_Buffer);
    procedure Run is
       Id, Next : Process.PID;
       Index, N : Natural;
@@ -77,10 +83,14 @@ package body Test_Process is
       pragma Assert (Reply.Error = Unsupported);
       Process.Table.Wait (Processes, Process.Kernel_PID, Id, Code, S);
       pragma Assert (S = Would_Block);
+      Processes.Entries (Index).Hardware_Root := 16#20000#;
       Calls.Invoke (Processes, Id, FS, 0, (42, 0, 0, 0, 0), Reply);
       pragma Assert (Reply.Error = Success);
       pragma Assert (FS.Nodes (N).Open_Count = 0);
       pragma Assert (IO.Handles.Resolve (Processes.Entries (Index).Handles, H) = 0);
+      Process.Table.Wait (Processes, Process.Kernel_PID, Id, Code, S);
+      pragma Assert (S = Would_Block and Process.Table.Resolve (Processes, Id) = Index);
+      Processes.Entries (Index).Hardware_Root := 0;
       Process.Table.Wait (Processes, Process.Kernel_PID, Id, Code, S);
       pragma Assert (S = Success and Code = 42 and Process.Table.Resolve (Processes, Id) = 0);
       Process.Table.Create (Processes, Process.Kernel_PID, (1000, 1000), Next, S);

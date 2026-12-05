@@ -1,12 +1,6 @@
 package body AxiomOS.Sync is
    use type U32, U64;
 
-   function Slot (Word : not null access constant U32) return U64 is
-      pragma Warnings (Off, Word);
-   begin
-      return Number (Word'Address);
-   end Slot;
-
    function Load (Address : U64) return U32 is
    begin
       --  Compare_Exchange with any expectation returns the current word
@@ -38,40 +32,32 @@ package body AxiomOS.Sync is
 
    procedure Acquire (Lock : in out Mutex; Owner : U64; Result : out Status) is
    begin
-      if Load (Number (Lock.State'Address)) /= 0 and then Lock.Owner = Owner then
-         Result := Invalid_Argument;
-         return;
-      end if;
-      while Compare_Exchange (Number (Lock.State'Address), 0, 1) /= 0 loop
+      loop
+         Result := Try_Acquire (Lock, Owner);
+         exit when Result /= Would_Block;
          Pause;
       end loop;
-      Lock.Owner := Owner;
-      Result := Success;
    end Acquire;
 
    function Try_Acquire (Lock : in out Mutex; Owner : U64) return Status is
+      Previous : U32;
    begin
-      if Load (Number (Lock.State'Address)) /= 0 and then Lock.Owner = Owner then
+      if Owner = No_Owner or else Owner > U64 (U32'Last) then
          return Invalid_Argument;
       end if;
-      if Compare_Exchange (Number (Lock.State'Address), 0, 1) /= 0 then
-         return Would_Block;
-      end if;
-      Lock.Owner := Owner;
-      return Success;
+      Previous := Compare_Exchange (Number (Lock.Owner'Address), 0, U32 (Owner));
+      if Previous = 0 then return Success;
+      elsif U64 (Previous) = Owner then return Invalid_Argument;
+      else return Would_Block; end if;
    end Try_Acquire;
 
    procedure Release (Lock : in out Mutex; Owner : U64; Result : out Status) is
-      Unused : U32;
-      pragma Unreferenced (Unused);
    begin
       Result := Permission_Denied;
-      if Lock.Owner /= Owner or else Load (Number (Lock.State'Address)) = 0 then
-         return;
+      if Owner = No_Owner or else Owner > U64 (U32'Last) then return; end if;
+      if Compare_Exchange (Number (Lock.Owner'Address), U32 (Owner), 0) = U32 (Owner) then
+         Result := Success;
       end if;
-      Lock.Owner := No_Owner;
-      Unused := Compare_Exchange (Number (Lock.State'Address), 1, 0);
-      Result := Success;
    end Release;
 
    procedure Initialize (Sema : out Semaphore; Initial, Maximum : U32) is

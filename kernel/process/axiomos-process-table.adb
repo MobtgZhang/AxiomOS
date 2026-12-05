@@ -75,6 +75,28 @@ package body AxiomOS.Process.Table is
       State.Entries (I).State := Running;
       Result := Success;
    end Start;
+   procedure Transition (State : in out Manager; Id : PID; From, Into : Lifecycle; Result : out Status) is
+      Slot : constant Natural := Resolve (State, Id);
+   begin
+      Result := Bad_Handle;
+      if Slot = 0 then return; end if;
+      Result := Busy;
+      if State.Entries (Slot).State /= From then return; end if;
+      State.Entries (Slot).State := Into;
+      Result := Success;
+   end Transition;
+   procedure Preempt (State : in out Manager; Id : PID; Result : out Status) is
+   begin
+      Transition (State, Id, Running, Ready, Result);
+   end Preempt;
+   procedure Block (State : in out Manager; Id : PID; Result : out Status) is
+   begin
+      Transition (State, Id, Running, Blocked, Result);
+   end Block;
+   procedure Wake (State : in out Manager; Id : PID; Result : out Status) is
+   begin
+      Transition (State, Id, Blocked, Ready, Result);
+   end Wake;
    procedure Exit_Process (State : in out Manager; Id : PID; Files : in out VFS.File_System; Code : U32;
                            Result : out Status) is
       I : constant Natural := Resolve (State, Id);
@@ -98,7 +120,7 @@ package body AxiomOS.Process.Table is
       Result := Permission_Denied;
       if State.Entries (I).Parent /= Parent then return; end if;
       Result := Would_Block;
-      if State.Entries (I).State /= Zombie then return; end if;
+      if State.Entries (I).State /= Zombie or else State.Entries (I).Hardware_Root /= 0 then return; end if;
       Code := State.Entries (I).Exit_Code;
       State.Entries (I).State := Unused;
       State.Entries (I).Generation := State.Entries (I).Generation + 1;

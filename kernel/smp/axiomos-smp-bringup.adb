@@ -14,7 +14,8 @@ package body AxiomOS.SMP.Bringup is
    type Flags is array (CPU_Index) of aliased U32 with Atomic_Components;
    Online_Flags : Flags;
    Lock : Locks.Spinlock;
-   Counter : U64;
+   Guard : Locks.Mutex;
+   Counter, Guarded_Counter : U64;
    Gate : aliased U32 with Atomic;
    procedure Wait_Gate (CPU : CPU_Index; Argument : U64; Result : out Status) is
       pragma Unreferenced (CPU, Argument);
@@ -32,10 +33,15 @@ package body AxiomOS.SMP.Bringup is
       Work.Serve (CPU_Index (Index));
    end Worker;
    procedure Increment (CPU : CPU_Index; Argument : U64; Result : out Status) is
-      pragma Unreferenced (CPU);
+      Owner : constant U64 := U64 (CPU) + 1;
    begin
       for I in 1 .. Argument loop
          Locks.Acquire (Lock); Counter := Counter + 1; Locks.Release (Lock);
+         Locks.Acquire (Guard, Owner, Result);
+         if Result /= Success then return; end if;
+         Guarded_Counter := Guarded_Counter + 1;
+         Locks.Release (Guard, Owner, Result);
+         if Result /= Success then return; end if;
       end loop;
       Result := Success;
    end Increment;
@@ -54,7 +60,7 @@ package body AxiomOS.SMP.Bringup is
       Ignore : U32;
    begin
       CPUs := (others => <>);
-      Work.Initialize; Locks.Initialize (Lock); Counter := 0;
+      Work.Initialize; Locks.Initialize (Lock); Counter := 0; Guarded_Counter := 0;
       Online_Flags := (others => 0);
       Topology.Register_CPU (CPUs, BSP, True, Index, Result);
       if Result /= Success then return; end if;
@@ -112,6 +118,7 @@ package body AxiomOS.SMP.Bringup is
             if Result /= Busy then Result := Corrupt; return; end if;
          end loop;
          Increment (CPUs.Bootstrap, U64 (CPUs.Count - 1) * 1000, S);
+         if S /= Success then Result := S; return; end if;
          for I in 1 .. CPUs.Count - 1 loop
             Work.Wait (Jobs (I), 5_000_000, Result);
             if Result /= Success then return; end if;
@@ -119,7 +126,9 @@ package body AxiomOS.SMP.Bringup is
             if Result /= Bad_Handle or else Done then Result := Corrupt; return; end if;
          end loop;
       end loop;
-      if Counter /= U64 (CPUs.Count - 1) * 4000 then Result := Corrupt; return; end if;
+      if Counter /= U64 (CPUs.Count - 1) * 4000 or else Guarded_Counter /= Counter then
+         Result := Corrupt; return;
+      end if;
       if CPUs.Count > 1 then
          Gate := 0;
          Work.Submit (1, Wait_Gate'Access, 0, Extra, Result);

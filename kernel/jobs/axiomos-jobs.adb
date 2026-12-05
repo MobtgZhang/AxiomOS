@@ -23,8 +23,10 @@ package body AxiomOS.Jobs is
          J.Program_Length := 0;
          J.Exit_Code := 0;
          J.Failed_To_Start := False;
+         J.Domain := 0;
       end loop;
       State.Reserved := 0;
+      Process.Domains.Initialize (State.Accounts);
    end Initialize;
 
    procedure Set_Page_Limit (State : in out Manager; Limit : U64) is
@@ -39,11 +41,21 @@ package body AxiomOS.Jobs is
 
    procedure Submit (State : in out Manager; Program : String;
                      Priority : U32; Kind : Job_Class; User_Id : U32;
-                     Pages : U64; Id : out Job_Id; Result : out Status) is
+                     Pages : U64; Domain : U64;
+                     Id : out Job_Id; Result : out Status) is
    begin
       Id := No_Job;
       Result := Invalid_Argument;
       if Program'Length = 0 or else Program'Length > Max_Program then
+         return;
+      end if;
+      --  An unknown domain is refused here rather than at admission, so a
+      --  typo never silently downgrades to an unaccounted job.
+      if Domain /= U64 (Process.Domains.No_Domain) and then
+        Process.Domains.Resolve (State.Accounts,
+                                 Process.Domains.Domain_Id (Domain)) = 0
+      then
+         Result := Bad_Handle;
          return;
       end if;
       for I in State.Entries'Range loop
@@ -63,7 +75,8 @@ package body AxiomOS.Jobs is
                                      Program_Length => 0,
                                      Worker => Process.Kernel_PID,
                                      Exit_Code => 0,
-                                     Failed_To_Start => False);
+                                     Failed_To_Start => False,
+                                     Domain => Domain);
                State.Entries (I).Program (1 .. Program'Length) :=
                  Program (Program'First .. Program'First + Program'Length - 1);
                State.Entries (I).Program_Length := Program'Length;
@@ -78,6 +91,7 @@ package body AxiomOS.Jobs is
 
    procedure Cancel (State : in out Manager; Id : Job_Id; Result : out Status) is
       I : constant Natural := Resolve (State, Id);
+      Refunded : Status;
    begin
       Result := Bad_Handle;
       if I = 0 then return; end if;
@@ -85,6 +99,13 @@ package body AxiomOS.Jobs is
       if State.Entries (I).State = Running then return; end if;
       if State.Entries (I).State = Admitted then
          State.Reserved := State.Reserved - State.Entries (I).Pages;
+         if State.Entries (I).Domain /=
+           U64 (Process.Domains.No_Domain)
+         then
+            Process.Domains.Refund (State.Accounts,
+              Process.Domains.Domain_Id (State.Entries (I).Domain),
+              Process.Domains.Pages, State.Entries (I).Pages, Refunded);
+         end if;
       end if;
       State.Entries (I).State := Empty;
       State.Entries (I).Generation := State.Entries (I).Generation + 1;
@@ -99,6 +120,7 @@ package body AxiomOS.Jobs is
       Best : Natural := 0;
       Queued : Boolean := False;
       Fits : Boolean;
+      Refunded : Status;
    begin
       Program_Length := 0;
       Pages := 0;
@@ -110,6 +132,13 @@ package body AxiomOS.Jobs is
             Queued := True;
             Fits := State.Page_Limit = 0 or else
               State.Reserved + State.Entries (I).Pages <= State.Page_Limit;
+            if Fits and then State.Entries (I).Domain /=
+              U64 (Process.Domains.No_Domain)
+            then
+               Fits := Process.Domains.Fits (State.Accounts,
+                 Process.Domains.Domain_Id (State.Entries (I).Domain),
+                 Process.Domains.Pages, State.Entries (I).Pages);
+            end if;
             if Fits and then
               (Best = 0 or else
                State.Entries (I).Priority > State.Entries (Best).Priority)
@@ -132,6 +161,11 @@ package body AxiomOS.Jobs is
          Id := Job_Id (U64 (Job.Generation) * 256 + U64 (Best));
          Job.State := Admitted;
          State.Reserved := State.Reserved + Job.Pages;
+         if Job.Domain /= U64 (Process.Domains.No_Domain) then
+            Process.Domains.Charge (State.Accounts,
+              Process.Domains.Domain_Id (Job.Domain),
+              Process.Domains.Pages, Job.Pages, Refunded);
+         end if;
          Result := Success;
       end;
    end Admit;
@@ -154,6 +188,7 @@ package body AxiomOS.Jobs is
    procedure Complete (State : in out Manager; Id : Job_Id; Code : U32;
                        Result : out Status) is
       I : constant Natural := Resolve (State, Id);
+      Refunded : Status;
    begin
       Result := Bad_Handle;
       if I = 0 then return; end if;
@@ -164,11 +199,17 @@ package body AxiomOS.Jobs is
       State.Entries (I).Worker := Process.Kernel_PID;
       State.Entries (I).State := Done;
       State.Reserved := State.Reserved - State.Entries (I).Pages;
+      if State.Entries (I).Domain /= U64 (Process.Domains.No_Domain) then
+         Process.Domains.Refund (State.Accounts,
+           Process.Domains.Domain_Id (State.Entries (I).Domain),
+           Process.Domains.Pages, State.Entries (I).Pages, Refunded);
+      end if;
       Result := Success;
    end Complete;
 
    procedure Fail (State : in out Manager; Id : Job_Id; Result : out Status) is
       I : constant Natural := Resolve (State, Id);
+      Refunded : Status;
    begin
       Result := Bad_Handle;
       if I = 0 then return; end if;
@@ -178,6 +219,13 @@ package body AxiomOS.Jobs is
       then return; end if;
       if State.Entries (I).State = Admitted then
          State.Reserved := State.Reserved - State.Entries (I).Pages;
+         if State.Entries (I).Domain /=
+           U64 (Process.Domains.No_Domain)
+         then
+            Process.Domains.Refund (State.Accounts,
+              Process.Domains.Domain_Id (State.Entries (I).Domain),
+              Process.Domains.Pages, State.Entries (I).Pages, Refunded);
+         end if;
       end if;
       State.Entries (I).Exit_Code := 127;
       State.Entries (I).Failed_To_Start := True;

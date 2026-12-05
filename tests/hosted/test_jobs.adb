@@ -21,19 +21,19 @@ package body Test_Jobs is
       pragma Assert (Jobs.Reserved_Pages (State) = 0);
 
       --  Longest accepted program name and rejection beyond the bound.
-      Jobs.Submit (State, "/bin/tool-that-has-exactly-31ch", 0, Jobs.Batch, 1000, 4,
+      Jobs.Submit (State, "/bin/tool-that-has-exactly-31ch", 0, Jobs.Batch, 1000, 4, 0,
                    First, S);
       pragma Assert (S = Success and First /= Jobs.No_Job);
-      Jobs.Submit (State, "/bin/way-too-long-program-name-exceeds", 0, Jobs.Batch, 1000,
-                   1, Second, S);
+      Jobs.Submit (State, "/bin/way-too-long-program-name-exceeds", 0,
+                   Jobs.Batch, 1000, 1, 0, Second, S);
       pragma Assert (S = Invalid_Argument and Second = Jobs.No_Job);
       pragma Assert (Jobs.Count (State, Jobs.Held) = 1);
 
-      Jobs.Submit (State, "/bin/low", 1, Jobs.Batch, 1000, 2, Second, S);
+      Jobs.Submit (State, "/bin/low", 1, Jobs.Batch, 1000, 2, 0, Second, S);
       pragma Assert (S = Success);
-      Jobs.Submit (State, "/bin/high", 9, Jobs.Interactive, 1000, 4, Third, S);
+      Jobs.Submit (State, "/bin/high", 9, Jobs.Interactive, 1000, 4, 0, Third, S);
       pragma Assert (S = Success);
-      Jobs.Submit (State, "/bin/huge", 5, Jobs.Batch, 1000, 100, Huge, S);
+      Jobs.Submit (State, "/bin/huge", 5, Jobs.Batch, 1000, 100, 0, Huge, S);
       pragma Assert (S = Success);
 
       --  Page budget: priority order first, then the over-budget job is
@@ -101,7 +101,7 @@ package body Test_Jobs is
       pragma Assert (S = Bad_Handle);
 
       --  A stale id from the first generation must not resolve.
-      Jobs.Submit (State, "/bin/next", 0, Jobs.System, 1000, 1, First, S);
+      Jobs.Submit (State, "/bin/next", 0, Jobs.System, 1000, 1, 0, First, S);
       pragma Assert (S = Success and First /= Third);
       Jobs.Fail (State, First, S);
       pragma Assert (S = Success);
