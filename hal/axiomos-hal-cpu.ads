@@ -1,5 +1,7 @@
 with AxiomOS.Types; use AxiomOS.Types;
 package AxiomOS.HAL.CPU with Preelaborate is
+   function Local_Index return U64
+     with Import, Convention => C, External_Name => "axiom_context_cpu";
    procedure Serial_Put (Value : U32)
      with Import, Convention => C, External_Name => "axiom_serial_put";
    function Serial_Try_Get return U32
@@ -8,6 +10,10 @@ package AxiomOS.HAL.CPU with Preelaborate is
      External_Name => "axiom_halt", No_Return;
    procedure Disable_Interrupts with Import, Convention => C,
      External_Name => "axiom_disable_interrupts";
+   procedure Mask_Interrupts (Saved : in out U64) with Import, Convention => C,
+     External_Name => "axiom_mask_interrupts";
+   procedure Restore_Interrupts (Saved : U64) with Import, Convention => C,
+     External_Name => "axiom_restore_interrupts";
    procedure Pause with Import, Convention => C,
      External_Name => "axiom_pause";
    procedure Handoff (Entry_Point, Info, Stack_Top : U64)

@@ -8,6 +8,21 @@ efi_entry:
 axiom_disable_interrupts:
     cli
     ret
+.globl axiom_mask_interrupts
+axiom_mask_interrupts:
+    pushfq
+    pop %rax
+    cli
+    shr $9, %eax
+    and $1, %eax
+    mov %rax, (%rcx)
+    ret
+.globl axiom_restore_interrupts
+axiom_restore_interrupts:
+    test %ecx, %ecx
+    jz axiom_disable_interrupts
+    sti
+    ret
 .globl axiom_halt
 axiom_halt:
     cli

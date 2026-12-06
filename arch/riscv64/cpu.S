@@ -9,6 +9,18 @@ efi_entry:
 axiom_disable_interrupts:
     csrci sstatus, 2
     ret
+.globl axiom_mask_interrupts
+axiom_mask_interrupts:
+    csrrci t0, sstatus, 2
+    srli t0, t0, 1
+    andi t0, t0, 1
+    sd t0, 0(a0)
+    ret
+.globl axiom_restore_interrupts
+axiom_restore_interrupts:
+    beqz a0, axiom_disable_interrupts
+    csrsi sstatus, 2
+    ret
 .globl axiom_halt
 axiom_halt:
     csrci sstatus, 2

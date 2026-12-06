@@ -12,22 +12,29 @@ package body AxiomOS.Sync is
    begin
       Lock.Ticket := 0;
       Lock.Grant := 0;
+      Lock.Saved := 0;
    end Initialize;
 
    procedure Acquire (Lock : in out Spinlock) is
-      Mine : constant U32 := Fetch_Add (Number (Lock.Ticket'Address), 1);
+      Saved : U64 := 0;
+      Mine : U32;
    begin
+      Protect_Spin (Saved);
+      Mine := Fetch_Add (Number (Lock.Ticket'Address), 1);
       while Load (Number (Lock.Grant'Address)) /= Mine loop
          Pause;
       end loop;
+      Lock.Saved := Saved;
    end Acquire;
 
    procedure Release (Lock : in out Spinlock) is
       Current : constant U32 := Load (Number (Lock.Grant'Address));
+      Saved : constant U64 := Lock.Saved;
       Unused : U32;
       pragma Unreferenced (Unused);
    begin
       Unused := Compare_Exchange (Number (Lock.Grant'Address), Current, Current + 1);
+      Unprotect_Spin (Saved);
    end Release;
 
    procedure Acquire (Lock : in out Mutex; Owner : U64; Result : out Status) is

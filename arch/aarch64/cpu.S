@@ -8,6 +8,22 @@ efi_entry:
 axiom_disable_interrupts:
     msr daifset, #15
     ret
+.globl axiom_mask_interrupts
+axiom_mask_interrupts:
+    mrs x1, daif
+    msr daifset, #2
+    tst x1, #0x80
+    cset x1, eq
+    str x1, [x0]
+    ret
+.globl axiom_restore_interrupts
+axiom_restore_interrupts:
+    cbz x0, 1f
+    msr daifclr, #2
+    isb
+    ret
+1:  msr daifset, #2
+    ret
 .globl axiom_halt
 axiom_halt:
     msr daifset, #15

@@ -9,6 +9,20 @@ axiom_disable_interrupts:
     li.w $t0, 4
     csrxchg $zero, $t0, 0
     jr $ra
+.globl axiom_mask_interrupts
+axiom_mask_interrupts:
+    li.w $t0, 4
+    move $t1, $zero
+    csrxchg $t1, $t0, 0
+    bstrpick.d $t1, $t1, 2, 2
+    st.d $t1, $a0, 0
+    jr $ra
+.globl axiom_restore_interrupts
+axiom_restore_interrupts:
+    li.w $t0, 4
+    slli.d $a0, $a0, 2
+    csrxchg $a0, $t0, 0
+    jr $ra
 .globl axiom_halt
 axiom_halt:
     li.w $t0, 4

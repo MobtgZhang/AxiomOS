@@ -17,6 +17,8 @@ generic
    with function Fetch_Add (Address : U64; Value : U32) return U32;
    --  CPU relaxation hint used inside every busy loop.
    with procedure Pause;
+   with procedure Protect_Spin (Saved : in out U64) is null;
+   with procedure Unprotect_Spin (Saved : U64) is null;
 package AxiomOS.Sync with Preelaborate is
    --  Ticket spinlock: Acquire hands out monotonically increasing tickets and
    --  busy-waits until the grant counter reaches the caller's ticket, so
@@ -49,6 +51,7 @@ private
    type Spinlock is limited record
       Ticket : aliased U32 := 0 with Atomic;
       Grant  : aliased U32 := 0 with Atomic;
+      Saved : U64 := 0;
    end record;
    type Mutex is limited record
       Owner : aliased U32 := 0 with Atomic;
