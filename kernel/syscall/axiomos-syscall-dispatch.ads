@@ -11,5 +11,5 @@ package AxiomOS.Syscall.Dispatch is
    procedure Invoke (Processes : in out AxiomOS.Process.Manager;
                      Caller : AxiomOS.Process.PID;
                      Files : in out AxiomOS.VFS.File_System;
-                     Number : U64; Args : Arguments; Reply : out Return_Value);
+                     Number : U64; Args : Arguments; Reply : out Return_Value; Parked : Boolean := False);
 end AxiomOS.Syscall.Dispatch;

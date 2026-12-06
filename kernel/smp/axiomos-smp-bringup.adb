@@ -11,6 +11,7 @@ with AxiomOS.SMP.Work;
 with AxiomOS.Raw;
 package body AxiomOS.SMP.Bringup is
    use type U32, U64;
+   Scheduler_Stack_Pages : constant := 64;
    type Flags is array (CPU_Index) of aliased U32 with Atomic_Components;
    Online_Flags : Flags;
    Lock : Locks.Spinlock;
@@ -81,12 +82,12 @@ package body AxiomOS.SMP.Bringup is
             if Result /= Success then return; end if;
             Memory.Physical.Allocate (Pages, 1, Page_Size, Memory.Physical.Kernel, Context, Result);
             if Result /= Success then return; end if;
-            Memory.Physical.Allocate (Pages, 8, Page_Size, Memory.Physical.Kernel, Stack, Result);
+            Memory.Physical.Allocate (Pages, Scheduler_Stack_Pages, Page_Size, Memory.Physical.Kernel, Stack, Result);
             if Result /= Success then
                Memory.Physical.Release (Pages, Context, 1, S); return;
             end if;
             Raw.Zero (Context, Page_Size);
-            Raw.Store64 (Context, Stack + 8 * Page_Size);
+            Raw.Store64 (Context, Stack + Scheduler_Stack_Pages * Page_Size);
             Raw.Store64 (Context + 8, U64 (Index));
             First := HAL.Clock.Now;
             Startup.Begin_Start (CPUs, Index, First, 5_000_000, Result);

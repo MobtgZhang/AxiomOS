@@ -8,11 +8,13 @@ with AxiomOS.Kernel.Locks;
 with AxiomOS.Kernel.State;
 with AxiomOS.Memory.Physical;
 with AxiomOS.Raw;
+with AxiomOS.SMP.Preemption;
 with AxiomOS.SMP.Work;
 package body AxiomOS.Kernel.Fibers is
-   use type U64;
+   package Fair renames Scheduler.EEVDF;
+   use type U64, Fair.Entity_Id;
    subtype Slot is Id range 1 .. Id'Last;
-   type Phase is (Unused, Ready, Running, Yielding, Parking, Notified, Blocked, Exited);
+   type Phase is (Unused, Ready, Running, Yielding, Parking, Notified, Blocked, Exited, Retiring);
    Stack_Pages : constant := 16;
    type Control is record
       State : Phase := Unused;
@@ -20,6 +22,7 @@ package body AxiomOS.Kernel.Fibers is
       Action : Work;
       CPU : SMP.CPU_Index;
       Held : Natural := 0;
+      Entity : Fair.Entity_Id := Fair.No_Entity;
       Extended : HAL.Context.Extended_Frame;
    end record;
    Fibers : array (Slot) of Control;
@@ -27,11 +30,12 @@ package body AxiomOS.Kernel.Fibers is
       Current, Last : Id := No_Fiber;
       Frame : U64;
       Preemptible : Boolean := False with Volatile;
+      Managed : Boolean := False with Volatile;
       Preemptions : U64 := 0 with Volatile;
       Extended : HAL.Context.Extended_Frame;
    end record;
    Locals : array (SMP.CPU_Index) of Local;
-   Guard : Locks.Spinlock renames State.Runtime_Guard;
+   Guard : Locks.Spinlock;
    Live : Natural := 0;
    type Launch_State is (Idle, Preparing, Running_Group, Cancelled);
    Launch : Launch_State := Idle with Atomic;
@@ -81,9 +85,11 @@ package body AxiomOS.Kernel.Fibers is
       Result := No_Space;
       for Index in Slot loop
          if Fibers (Index).State = Unused then
+            Locks.Acquire (State.Kernel_Page_Guard);
             Memory.Physical.Allocate (State.Pages, Stack_Pages, Page_Size, Memory.Physical.Kernel, Stack, Result);
+            Locks.Release (State.Kernel_Page_Guard);
             if Result = Success then
-               Fibers (Index) := (Ready, Stack, 0, Argument, Action, CPU, 0, (others => 0));
+               Fibers (Index) := (Ready, Stack, 0, Argument, Action, CPU, 0, Fair.No_Entity, (others => 0));
                HAL.Context.Initialize_Extended (Raw.Number (Fibers (Index).Extended'Address));
                Live := Live + 1;
             end if;
@@ -115,7 +121,7 @@ package body AxiomOS.Kernel.Fibers is
    procedure Preemptible_Work (Action : not null Work; Argument : U64) is
       Scheduler : Local renames Locals (CPU_Index);
    begin
-      if Scheduler.Current = No_Fiber or else Scheduler.Preemptible then
+      if Scheduler.Current = No_Fiber or else Scheduler.Preemptible or else Scheduler.Managed then
          HAL.Console.Panic ("invalid kernel preemptible scope");
       end if;
       Scheduler.Preemptible := True;
@@ -131,9 +137,11 @@ package body AxiomOS.Kernel.Fibers is
    procedure Tick is
       Scheduler : Local renames Locals (CPU_Index);
       Executing : constant Id := Scheduler.Current;
+      Scoped : constant Boolean := Scheduler.Preemptible;
    begin
       HAL.Timer.Acknowledge;
-      if not Scheduler.Preemptible then return; end if;
+      if not (Scoped or else Scheduler.Managed) then return; end if;
+      if SMP.Preemption.Spin_Protected then HAL.Timer.Arm; return; end if;
       Scheduler.Preemptible := False;
       Scheduler.Preemptions := Scheduler.Preemptions + 1;
       if Executing = No_Fiber then HAL.Console.Panic ("kernel tick outside fiber"); end if;
@@ -141,21 +149,27 @@ package body AxiomOS.Kernel.Fibers is
       Fibers (Executing).State := Yielding;
       Locks.Release (Guard);
       Switch_Back (Executing);
-      Scheduler.Preemptible := True;
-      HAL.Timer.Arm;
+      if Scoped then
+         Scheduler.Preemptible := True;
+         HAL.Timer.Arm;
+      end if;
    end Tick;
 
    procedure Migrate (CPU : SMP.CPU_Index; Result : out Status) is
       Executing : constant Id := Current;
+      Saved : U64 := 0;
    begin
       Result := Invalid_Argument;
       if Executing = No_Fiber or else not Serviced (CPU) then return; end if;
       if Locals (CPU_Index).Preemptible then return; end if;
+      HAL.CPU.Mask_Interrupts (Saved);
+      if Locals (CPU_Index).Managed and then Saved = 0 then return; end if;
       Locks.Acquire (Guard);
       Fibers (Executing).CPU := CPU;
       Fibers (Executing).State := Yielding;
       Locks.Release (Guard);
       Switch_Back (Executing);
+      HAL.CPU.Restore_Interrupts (Saved);
       Result := Success;
    end Migrate;
 
@@ -169,9 +183,12 @@ package body AxiomOS.Kernel.Fibers is
    procedure Lock (Item : in out Mutex; Result : out Status) is
       Executing : constant Id := Current;
       Sleep : Boolean := False;
+      Saved : U64 := 0;
    begin
       Result := Invalid_Argument;
       if Executing = No_Fiber or else Locals (CPU_Index).Preemptible then return; end if;
+      HAL.CPU.Mask_Interrupts (Saved);
+      if Locals (CPU_Index).Managed and then Saved = 0 then return; end if;
       Locks.Acquire (Guard);
       if Item.Owner = No_Fiber then
          Item.Owner := Executing;
@@ -188,6 +205,7 @@ package body AxiomOS.Kernel.Fibers is
          Switch_Back (Executing);
          Result := Success;
       end if;
+      HAL.CPU.Restore_Interrupts (Saved);
    end Lock;
 
    procedure Unlock (Item : in out Mutex; Result : out Status) is
@@ -223,7 +241,9 @@ package body AxiomOS.Kernel.Fibers is
    procedure Start is
       Executing : constant Id := Current;
    begin
+      if Locals (CPU_Index).Managed then HAL.Context.Enable_Kernel_IRQs; end if;
       Fibers (Executing).Action (Fibers (Executing).Argument);
+      HAL.CPU.Disable_Interrupts;
       Locks.Acquire (Guard);
       if Fibers (Executing).Held /= 0 then HAL.Console.Panic ("kernel fiber exited with a mutex"); end if;
       Fibers (Executing).State := Exited;
@@ -232,11 +252,25 @@ package body AxiomOS.Kernel.Fibers is
       HAL.Console.Panic ("resumed dead kernel fiber");
    end Start;
 
-   function Run_One (CPU : SMP.CPU_Index) return Boolean is
+   procedure Admit_Ready (CPU : SMP.CPU_Index; Queue : in out Fair.Manager; Result : out Status) is
+   begin
+      Result := Success;
+      Locks.Acquire (Guard);
+      for Item of Fibers loop
+         if Item.State = Ready and then Item.CPU = CPU and then Item.Entity = Fair.No_Entity then
+            Fair.Enqueue (Queue, Fair.Weight_Unit, 1, Item.Entity, Result);
+            exit when Result /= Success;
+         end if;
+      end loop;
+      Locks.Release (Guard);
+   end Admit_Ready;
+
+   function Run_One (CPU : SMP.CPU_Index; Queue : access Fair.Manager := null;
+                     Entity : Fair.Entity_Id := Fair.No_Entity) return Boolean is
       Scheduler : Local renames Locals (CPU);
       Selected : Id := No_Fiber;
       Destination : SMP.CPU_Index := CPU;
-      Group_Finished : Boolean;
+      Group_Finished, Retire : Boolean;
       Result : Status;
    begin
       if CPU /= CPU_Index or else not Serviced (CPU) or else Scheduler.Current /= No_Fiber then return False; end if;
@@ -245,7 +279,8 @@ package body AxiomOS.Kernel.Fibers is
          declare
             Index : constant Slot := Id ((Natural (Scheduler.Last) + Natural (Offset) - 1) mod Natural (Id'Last) + 1);
          begin
-            if Fibers (Index).State = Ready and then Fibers (Index).CPU = CPU then
+            if Fibers (Index).State = Ready and then Fibers (Index).CPU = CPU and then
+              Fibers (Index).Entity = Entity then
                Selected := Index;
                Fibers (Index).State := Running;
                exit;
@@ -256,30 +291,50 @@ package body AxiomOS.Kernel.Fibers is
       if Selected = No_Fiber then return False; end if;
       Scheduler.Current := Selected;
       Scheduler.Last := Selected;
+      Scheduler.Managed := Queue /= null;
       HAL.Context.Save_Extended (Raw.Number (Scheduler.Extended'Address));
       HAL.Context.Restore_Extended (Raw.Number (Fibers (Selected).Extended'Address));
+      if Scheduler.Managed then HAL.Timer.Arm; end if;
       if Fibers (Selected).Frame = 0 then
          HAL.Context.Start_Kernel (Raw.Number (Scheduler.Frame'Address),
            Fibers (Selected).Stack + Stack_Pages * Page_Size, Raw.Number (Start'Address));
       else
          HAL.Context.Switch_Kernel (Raw.Number (Scheduler.Frame'Address), Fibers (Selected).Frame);
       end if;
+      if Scheduler.Managed then HAL.Timer.Stop; end if;
+      Scheduler.Managed := False;
       Scheduler.Current := No_Fiber;
       Locks.Acquire (Guard);
+      if Queue /= null then
+         Fair.Tick (Queue.all);
+         if Fibers (Selected).State not in Yielding | Notified or else Fibers (Selected).CPU /= CPU then
+            Fair.Remove (Queue.all, Entity, Result);
+            if Result /= Success then HAL.Console.Panic ("kernel fiber run queue"); end if;
+            Fibers (Selected).Entity := Fair.No_Entity;
+         end if;
+      end if;
       case Fibers (Selected).State is
          when Yielding | Notified =>
             Destination := Fibers (Selected).CPU;
             Fibers (Selected).State := Ready;
          when Parking => Fibers (Selected).State := Blocked;
-         when Exited =>
-            Memory.Physical.Release (State.Pages, Fibers (Selected).Stack, Stack_Pages, Result);
-            if Result /= Success then HAL.Console.Panic ("kernel fiber stack reclamation"); end if;
-            Fibers (Selected).State := Unused;
-            Live := Live - 1;
+         when Exited => Fibers (Selected).State := Retiring;
          when others => HAL.Console.Panic ("kernel fiber switch state");
       end case;
+      Retire := Fibers (Selected).State = Retiring;
       Group_Finished := Live = 0;
       Locks.Release (Guard);
+      if Retire then
+         Locks.Acquire (State.Kernel_Page_Guard);
+         Memory.Physical.Release (State.Pages, Fibers (Selected).Stack, Stack_Pages, Result);
+         Locks.Release (State.Kernel_Page_Guard);
+         if Result /= Success then HAL.Console.Panic ("kernel fiber stack reclamation"); end if;
+         Locks.Acquire (Guard);
+         Fibers (Selected).State := Unused;
+         Live := Live - 1;
+         Group_Finished := Live = 0;
+         Locks.Release (Guard);
+      end if;
       if Group_Finished and then Launch = Running_Group then
          for Peer in 0 .. Service_Count - 1 loop Notify (Peer); end loop;
       else
@@ -287,6 +342,10 @@ package body AxiomOS.Kernel.Fibers is
       end if;
       return True;
    end Run_One;
+
+   function Dispatch (CPU : SMP.CPU_Index; Queue : not null access Fair.Manager;
+                      Entity : Fair.Entity_Id) return Boolean is
+     (Run_One (CPU, Queue, Entity));
 
    procedure Run_On_CPU (CPU : SMP.CPU_Index; Result : out Status) is
       Last_Progress : U64 := HAL.Clock.Now;

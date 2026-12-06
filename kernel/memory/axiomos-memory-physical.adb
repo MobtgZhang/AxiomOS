@@ -183,6 +183,9 @@ package body AxiomOS.Memory.Physical is
       return 0;
    end Locate;
 
+   function Contains (State : Allocator; Address : U64) return Boolean is
+     (Locate (State, Address, 1) /= 0);
+
    procedure Return_Run (State : in out Allocator; Area : in out Region;
                          First, Limit : Natural) is
       Start : Natural := First;

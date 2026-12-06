@@ -1,14 +1,14 @@
 with AxiomOS.Types; use AxiomOS.Types;
+with AxiomOS.HAL.CPU;
 package AxiomOS.HAL.Context is
    type Local_State is limited record
       Saved_Stack, Trap_Stack, Logical_CPU : U64 := 0;
    end record with Convention => C;
    procedure Initialize (Kernel_Stack, CPU : U64; Local : aliased in out Local_State; Result : out Status);
-   function CPU_Index return U64
-     with Import, Convention => C, External_Name => "axiom_context_cpu";
+   function CPU_Index return U64 renames CPU.Local_Index;
    Max_User_Frame : constant := 272;
-   type Extended_Frame is new Bytes (1 .. 528) with Alignment => 16;
-   function Enable_Extended return U64
+   type Extended_Frame is new Bytes (1 .. 832) with Alignment => 64;
+   function Enable_Extended (Bootstrap : U64) return U64
      with Import, Convention => C, External_Name => "axiom_extended_enable";
    procedure Initialize_Extended (Frame : U64)
      with Import, Convention => C, External_Name => "axiom_extended_init";

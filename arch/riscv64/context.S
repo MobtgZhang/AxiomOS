@@ -344,7 +344,11 @@ axiom_user_abort:
     csrr a0, stval
     csrr a1, scause
     call axiom_user_memory_fault
-    j axiom_restore_user
+    beqz a0, axiom_restore_user
+    mv a0, sp
+    li a1, 272
+    call axiom_user_park
+    tail axiom_halt
 axiom_kernel_exception:
     csrrw sp, sscratch, sp
     addi sp, sp, -160

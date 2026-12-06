@@ -11,7 +11,7 @@ package AxiomOS.Process with Preelaborate is
       Length : Natural range 0 .. Max_Message := 0;
       Payload : Bytes (1 .. Max_Message) := (others => 0);
    end record;
-   type Lifecycle is (Unused, Created, Ready, Running, Blocked, Zombie);
+   type Lifecycle is (Unused, Created, Ready, Running, Blocked, Retiring, Zombie);
    type Credentials is record
       User_Id, Group_Id : U32 := 1000;
    end record;

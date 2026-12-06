@@ -12,7 +12,7 @@
 --  hook that drives Tick integrate in the scheduler rework.
 with AxiomOS.Types; use AxiomOS.Types;
 package AxiomOS.Scheduler.EEVDF with Preelaborate is
-   Max_Entities : constant := 128;
+   Max_Entities : constant := 144;
    Weight_Unit : constant := 1024; --  weight of a default entity
    Default_Slice : constant := 3;  --  ticks of budget per deadline
 

@@ -5,14 +5,18 @@ package body AxiomOS.Process.Table is
    begin
       for P of State.Entries loop P := (others => <>); end loop;
    end Initialize;
+   function Slot_Of (Id : PID) return Natural is (Natural (U64 (Id) mod 256));
+
+   function Identifier (State : Manager; Slot : Positive) return PID is
+     (PID (U64 (State.Entries (Slot).Generation) * 256 + U64 (Slot)));
+
    function Resolve (State : Manager; Id : PID) return Natural is
-      Slot : constant U64 := U64 (Id) mod 256;
+      Slot : constant Natural := Slot_Of (Id);
    begin
       if Slot = 0 or else Slot > Max_Processes or else
-        State.Entries (Natural (Slot)).State = Unused or else
-        U64 (State.Entries (Natural (Slot)).Generation) /= U64 (Id) / 256
+        State.Entries (Slot).State = Unused or else Identifier (State, Slot) /= Id
       then return 0; end if;
-      return Natural (Slot);
+      return Slot;
    end Resolve;
    procedure Create (State : in out Manager; Parent : PID; Identity : Credentials;
                      Id : out PID; Result : out Status) is
@@ -33,7 +37,7 @@ package body AxiomOS.Process.Table is
                State.Entries (I).State := Created;
                State.Entries (I).Parent := Parent;
                State.Entries (I).Identity := Identity;
-               Id := PID (U64 (Generation) * 256 + U64 (I));
+               Id := Identifier (State, I);
                Result := Success;
                return;
             end;
@@ -105,11 +109,22 @@ package body AxiomOS.Process.Table is
       if I = 0 then return; end if;
       Result := Busy;
       if State.Entries (I).State = Zombie then return; end if;
-      State.Entries (I).Exit_Code := Code;
       IO.Handles.Close_All (State.Entries (I).Handles, Files);
+      Publish_Exit (State, Id, Code, Result);
+   end Exit_Process;
+
+   procedure Publish_Exit (State : in out Manager; Id : PID; Code : U32; Result : out Status) is
+      I : constant Natural := Resolve (State, Id);
+   begin
+      Result := Bad_Handle;
+      if I = 0 then return; end if;
+      Result := Busy;
+      if State.Entries (I).State = Zombie or else
+        (for some Item of State.Entries (I).Handles.Entries => Item.Active) then return; end if;
+      State.Entries (I).Exit_Code := Code;
       State.Entries (I).State := Zombie;
       Result := Success;
-   end Exit_Process;
+   end Publish_Exit;
    procedure Wait (State : in out Manager; Parent, Child : PID;
                    Code : out U32; Result : out Status) is
       I : constant Natural := Resolve (State, Child);

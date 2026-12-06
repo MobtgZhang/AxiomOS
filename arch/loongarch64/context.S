@@ -392,7 +392,11 @@ axiom_user_abort:
     csrrd $a0, 0x7
     csrrd $a1, 0x5
     bl axiom_user_memory_fault
-    b axiom_restore_user
+    beqz $a0, axiom_restore_user
+    move $a0, $sp
+    li.w $a1, 272
+    bl axiom_user_park
+    b axiom_halt
 axiom_kernel_exception:
     csrwr $sp, 0x30
     addi.d $sp, $sp, -160

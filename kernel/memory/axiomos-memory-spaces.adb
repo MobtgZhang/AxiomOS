@@ -134,13 +134,11 @@ package body AxiomOS.Memory.Spaces is
       end loop;
    end Populate;
 
-   procedure Populate_With_Reclaim (Pages : in out Physical.Allocator;
-                                    Space : Virtual.Address_Space; Root, Address, Length : U64;
-                                    Write : Boolean; Result : out Status) is
-      Scan_Limit : constant := 64;
-      Reclaim_Limit : constant := 16;
-      Scanned, Reclaimed : Natural := 0;
-      Goal : U64;
+   procedure Reclaim_Zero_Pages (Pages : in out Physical.Allocator;
+                                 Space : Virtual.Address_Space; Root : U64;
+                                 Budget : in out Natural; Limit : Positive;
+                                 Reclaimed : out Natural; Result : out Status;
+                                 Keep_Address : U64 := 0; Keep_Length : U64 := 0) is
       function Is_Zero (Frame : U64) return Boolean is
       begin
          for Word in 0 .. Page_Size / 8 - 1 loop
@@ -149,10 +147,12 @@ package body AxiomOS.Memory.Spaces is
          return True;
       end Is_Zero;
    begin
-      Populate (Pages, Space, Root, Address, Length, Write, Result);
-      if Result /= Out_Of_Memory then return; end if;
-      Goal := U64'Min (Reclaim_Limit, (Address mod Page_Size + Length - 1) / Page_Size + 4);
+      Reclaimed := 0;
+      Result := Invalid_Argument;
+      if Root = 0 or else Keep_Length > U64'Last - Keep_Address then return; end if;
+      Result := Success;
       for Index in 1 .. Space.Count loop
+         exit when Budget = 0 or else Reclaimed = Limit;
          declare Item : Virtual.Mapping renames Space.Entries (Index);
          begin
             if Item.Deferred and then not Item.Access_Rights.Executable then
@@ -162,8 +162,9 @@ package body AxiomOS.Memory.Spaces is
                      Slot : constant U64 := Virtual.Frame_Slot (Item, Offset * Page_Size);
                      Frame : constant U64 := Raw.Load64 (Slot);
                   begin
-                     if Frame /= 0 and then (Page >= Address + Length or else Page + Page_Size <= Address) then
-                        Scanned := Scanned + 1;
+                     if Frame /= 0 and then (Keep_Length = 0 or else
+                       Page >= Keep_Address + Keep_Length or else Page + Page_Size <= Keep_Address) then
+                        Budget := Budget - 1;
                         if Is_Zero (Frame) then
                            HAL.MMU.Unmap_Page (Pages, Root, Page, Result);
                            if Result /= Success then Result := Corrupt; return; end if;
@@ -172,14 +173,28 @@ package body AxiomOS.Memory.Spaces is
                            if Result /= Success then Result := Corrupt; return; end if;
                            Reclaimed := Reclaimed + 1;
                         end if;
-                        exit when Scanned = Scan_Limit or else U64 (Reclaimed) = Goal;
+                        exit when Budget = 0 or else Reclaimed = Limit;
                      end if;
                   end;
                end loop;
             end if;
          end;
-         exit when Scanned = Scan_Limit or else U64 (Reclaimed) = Goal;
       end loop;
+   end Reclaim_Zero_Pages;
+
+   procedure Populate_With_Reclaim (Pages : in out Physical.Allocator;
+                                    Space : Virtual.Address_Space; Root, Address, Length : U64;
+                                    Write : Boolean; Result : out Status) is
+      Budget : Natural := 64;
+      Reclaimed : Natural;
+      Goal : Positive;
+   begin
+      Populate (Pages, Space, Root, Address, Length, Write, Result);
+      if Result /= Out_Of_Memory then return; end if;
+      Goal := Positive (U64'Min (16, (Address mod Page_Size + Length - 1) / Page_Size + 4));
+      Reclaim_Zero_Pages (Pages, Space, Root, Budget, Goal, Reclaimed, Result, Address, Length);
+      if Result /= Success then return; end if;
+      Result := Out_Of_Memory;
       if Reclaimed /= 0 then Populate (Pages, Space, Root, Address, Length, Write, Result); end if;
    end Populate_With_Reclaim;
 

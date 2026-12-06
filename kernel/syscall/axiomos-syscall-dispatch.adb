@@ -9,7 +9,7 @@ package body AxiomOS.Syscall.Dispatch is
    procedure Invoke (Processes : in out AxiomOS.Process.Manager;
                      Caller : AxiomOS.Process.PID;
                      Files : in out AxiomOS.VFS.File_System;
-                     Number : U64; Args : Arguments; Reply : out Return_Value) is
+                     Number : U64; Args : Arguments; Reply : out Return_Value; Parked : Boolean := False) is
       I : constant Natural := AxiomOS.Process.Table.Resolve (Processes, Caller);
       Count : Natural := 0;
       H : IO.Handle;
@@ -31,7 +31,8 @@ package body AxiomOS.Syscall.Dispatch is
    begin
       Reply := (0, Bad_Handle);
       if I = 0 then return; end if;
-      if Processes.Entries (I).State /= AxiomOS.Process.Running then
+      if Processes.Entries (I).State /= AxiomOS.Process.Running and then
+        (not Parked or else Processes.Entries (I).State /= AxiomOS.Process.Blocked) then
          Reply.Error := Busy; return;
       end if;
       case Number is
@@ -46,8 +47,6 @@ package body AxiomOS.Syscall.Dispatch is
             Prepare_Buffer (Processes.Entries (I), Args (1), Args (2), Number = 1, Reply.Error);
             if Reply.Error /= Success then return; end if;
             if Number = 1 then
-               -- Validate before consuming the stream. The BSP exclusively
-               -- owns the current process and its mappings during dispatch.
                IO.Streams.Read (Processes.Entries (I).Handles, Files,
                  IO.Handle (Args (0)), Buffer (0 .. Length - 1), Count, Reply.Error);
                if Reply.Error = Success and then Count > 0 then

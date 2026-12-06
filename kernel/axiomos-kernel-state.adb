@@ -7,6 +7,7 @@ package body AxiomOS.Kernel.State is
       CPUs := (others => <>);
       Devices := (others => <>);
       Jobs.Initialize (Job_Table);
-      Locks.Initialize (Runtime_Guard);
+      Locks.Initialize (Process_VM_Guard);
+      Locks.Initialize (Kernel_Page_Guard);
    end Initialize;
 end AxiomOS.Kernel.State;

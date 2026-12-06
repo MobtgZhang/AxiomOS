@@ -328,7 +328,16 @@ axiom_page_fault_stub:
     rep movsq
     cld
     add $8, %rsp
+    test %rax, %rax
+    jnz axiom_park_fault
     jmp axiom_restore_user_swap
+axiom_park_fault:
+    mov %rsp, %rcx
+    mov $160, %edx
+    and $-16, %rsp
+    sub $32, %rsp
+    call axiom_user_park
+    jmp axiom_halt
 .global axiom_fault_stub
 axiom_fault_stub:
     and $-16, %rsp

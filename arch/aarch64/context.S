@@ -309,6 +309,7 @@ axiom_restore_user:
     eret
 axiom_park_syscall:
     str xzr, [sp]
+axiom_park_fault:
     mov x0, sp
     mov x1, #272
     bl axiom_user_park
@@ -317,5 +318,6 @@ axiom_user_abort:
     mrs x0, far_el1
     mov x1, x4
     bl axiom_user_memory_fault
+    cbnz x0, axiom_park_fault
     b axiom_restore_user
 .section .note.GNU-stack,"",@progbits

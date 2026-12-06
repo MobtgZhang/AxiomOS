@@ -19,6 +19,11 @@ package AxiomOS.Memory.Spaces is
    procedure Populate_With_Reclaim (Pages : in out Physical.Allocator;
                                     Space : Virtual.Address_Space; Root, Address, Length : U64;
                                     Write : Boolean; Result : out Status);
+   procedure Reclaim_Zero_Pages (Pages : in out Physical.Allocator;
+                                 Space : Virtual.Address_Space; Root : U64;
+                                 Budget : in out Natural; Limit : Positive;
+                                 Reclaimed : out Natural; Result : out Status;
+                                 Keep_Address : U64 := 0; Keep_Length : U64 := 0);
    procedure Release (Pages : in out Physical.Allocator;
                       Space : in out Virtual.Address_Space; Root : U64;
                       Address, Length : U64; Result : out Status);

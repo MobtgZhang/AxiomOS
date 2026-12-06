@@ -48,5 +48,6 @@ package AxiomOS.Memory.Physical with Preelaborate is
                       Count : Positive; Result : out Status);
    procedure Retain (State : in out Allocator; Address : U64;
                      Result : out Status);
+   function Contains (State : Allocator; Address : U64) return Boolean;
    function Free_Pages (State : Allocator) return Natural is (State.Available);
 end AxiomOS.Memory.Physical;
