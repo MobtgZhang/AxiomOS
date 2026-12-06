@@ -46,6 +46,10 @@ kernel/main -> memory, smp, scheduler, vfs, io, drivers, process, jobs, sync, sy
 - `scripts/run-qemu.py`：从 UEFI 到用户异常及回收的硬件验收，日志保存在忽略的 `build/<isa>/`。
 - `scripts/check-architecture.py`：检查公共目录无内联汇编/ISA 选择，四个架构有一致 HAL 后端集合。
 
+## Multikernel 演进方向
+
+每核或每硬件局部域拥有自己的可变状态；其他核通过有界消息请求拥有者执行变更。现阶段常驻线程准入已走每核收件箱，进程表、分配器和 VFS 仍有共享状态。保留已验收的四架构 HAL，不以复制 Linux 内核结构为目标。见 [ADR 0003](adr/0003-multikernel-ownership.md)。
+
 ## 顺序与验收
 
 1. **工程骨架**：目录职责、接口归属、GPR 场景和跨架构工具链入口齐备。
