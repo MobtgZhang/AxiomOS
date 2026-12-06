@@ -21,8 +21,13 @@ package body User_Init is
    procedure Thread_Worker (Argument : Word) is
       Buffer : aliased String (1 .. 16) with Volatile;
       File : Word;
+      Duplicate : Word;
       Count : Word;
       Moved : Word;
+      Base : constant Word := 16#10_0000_0000#;
+      Cross_Page : constant Word := Base + 4090;
+      Copied : String (1 .. 16) with Import, Volatile,
+        Address => System.Storage_Elements.To_Address (16#10_0000_0FFA#);
       Stack_Cell : Word with Import, Volatile,
         Address => System.Storage_Elements.To_Address (16#806000#);
    begin
@@ -32,11 +37,22 @@ package body User_Init is
       Thread_Count := Thread_Count + 1;
       if Call (18, 1, 0, 0) /= 0 then Finish (62); end if;
       Moved := Call (24, 1, 0, 0);
-      if (Moved /= 1 and then Moved /= 0 - 2) or else Call (24, 0, 0, 0) /= 0 then Finish (63); end if;
+      if Moved /= 1 and then Moved /= 0 - 2 then Finish (63); end if;
       File := Call (3, Pointer (Thread_Path'Address), Thread_Path'Length, 1);
       if File >= 2 ** 63 then Finish (64); end if;
       Count := Call (1, File, Pointer (Buffer'Address), Buffer'Length);
-      if Count not in 1 .. Buffer'Length or else Call (4, File, 0, 0) /= 0 then Finish (65); end if;
+      if Count not in 7 .. Buffer'Length or else Call (15, File, 0, 0) < Count then Finish (65); end if;
+      Duplicate := Call (16, File, 1, 0);
+      if Duplicate >= 2 ** 63 or else Call (14, File, 0, 0) /= 0 or else
+        Call (14, Duplicate, 0, 1) /= Count or else Call (4, Duplicate, 0, 0) /= 0 or else
+        Call (7, Base, 8192, 11) /= Base or else Call (1, File, Cross_Page, Buffer'Length) /= Count then Finish (65); end if;
+      for Index in 1 .. Natural (Count) loop
+         if Copied (Index) /= Buffer (Index) then Finish (75); end if;
+      end loop;
+      if Call (13, Base + 4096, 4096, 1) /= 0 or else Call (1, File, Cross_Page, Buffer'Length) /= 0 - 6 or else
+        Call (14, File, 0, 1) /= Count or else Call (8, Base, 8192, 0) /= 0 or else
+        Call (1, File, Cross_Page, Buffer'Length) /= 0 - 6 or else Call (14, File, 0, 1) /= Count or else
+        Call (4, File, 0, 0) /= 0 then Finish (76); end if;
       Finish (Argument);
    end Thread_Worker;
 
@@ -74,6 +90,14 @@ package body User_Init is
          R := Call (0, Code, 0, 0);
          loop null; end loop;
       end Exit_With;
+      procedure Check_Owner_Fault is
+      begin
+         if Call (7, Base, 8192, 11) /= Base then Exit_With (70); end if;
+         if Pages (0) /= 0 then Exit_With (71); end if;
+         Pages (4096) := 42;
+         if Pages (4096) /= 42 or else Pages (0) /= 0 then Exit_With (72); end if;
+         if Call (8, Base, 8192, 0) /= 0 then Exit_With (74); end if;
+      end Check_Owner_Fault;
       procedure Check_Processes is
       begin
          if Call (5, 16#100000#, 16, 0) /= 0 - 6 or else
@@ -86,18 +110,23 @@ package body User_Init is
          for Index in 1 .. 8 loop
             if Word (Character'Pos (Parcel (Index))) /= (Child / 2 ** (8 * (Index - 1))) mod 256 then Exit_With (56); end if;
          end loop;
+         if Call (5, Pointer (Path'Address), Path'Length, 0) /= 0 - 13 or else
+           Call (6, Child, 0, 0) /= 0 - 10 then Exit_With (53); end if;
          if Call (6, Child, 0, 0) /= 0 - 10 or else Call (10, Pointer (Parcel'Address), 9, 0) /= 0 - 8 or else
            Call (9, Child, Pointer (Payload_Byte'Address), 1) /= 0 - 10 then Exit_With (57); end if;
          Ignore := Call (2, 257, Pointer (Process_Passed'Address), Process_Passed'Length);
       end Check_Processes;
       procedure Check_Threads is
-         First, Reused, Peer : Word;
+         First, Reused, Peer, Moved : Word;
       begin
          if Call (19, 16#100000#, 0, 0) /= 0 - 6 then Exit_With (66); end if;
          First := Call (19, Worker_Entry, 91, 0);
          if First /= 2 or else Call (17, 1, 0, 0) /= 0 or else Call (18, 1, 0, 0) /= 0 or else
            Call (20, First, 0, 0) /= 91 then Exit_With (67); end if;
+         Moved := Call (24, 1, 0, 0);
+         if Moved /= 1 and then Moved /= 0 - 2 then Exit_With (77); end if;
          Reused := Call (19, Worker_Entry, 92, 0);
+         if Call (24, 0, 0, 0) /= 0 then Exit_With (78); end if;
          if Reused /= 258 or else Call (20, First, 0, 0) /= 0 - 4 or else
            Call (20, Reused, 0, 0) /= 92 or else Thread_Count /= 2 then Exit_With (68); end if;
          Peer := Call (5, Pointer (Init_Path'Address), Init_Path'Length, 2 ** 31 + 3);
@@ -107,6 +136,7 @@ package body User_Init is
       end Check_Threads;
    begin
       if Argument = 2 ** 31 then
+         Check_Owner_Fault;
          Check_Processes;
          Check_Threads;
          Exit_With (0);
@@ -123,6 +153,7 @@ package body User_Init is
          end loop;
          Exit_With (Argument);
       elsif Argument /= 0 then
+         if Argument = 73 then Check_Owner_Fault; end if;
          if Call (9, 0, Pointer (Payload_Byte'Address), 1) /= 1 then Exit_With (51); end if;
          if Call (9, 0, Pointer (Payload_Byte'Address), 1) /= 0 - 8 then Exit_With (52); end if;
          Exit_With (Argument);

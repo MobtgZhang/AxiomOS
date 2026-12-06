@@ -19,7 +19,8 @@ FIRMWARE = {
                     '/usr/share/qemu-efi-loongarch64/QEMU_VARS.fd'),
 }
 MARKERS = ['AXIOM:MENU:READY', 'AXIOM:UEFI:EXITED', 'AXIOM:KERNEL:ENTER', 'AXIOM:MMU:POPULATE-ROLLBACK:PASS',
-           'AXIOM:MMU:LEAF:PASS', 'AXIOM:BLOCK:RESET:PASS', 'AXIOM:BLOCK:SMP:PASS', 'AXIOM:CLOCK:PASS', 'AXIOM:SMP:WORK:PASS',
+           'AXIOM:MMU:LEAF:PASS', 'AXIOM:VFS:COPY-OUT-REVOKED:PASS', 'AXIOM:BLOCK:RESET:PASS', 'AXIOM:BLOCK:SMP:PASS',
+           'AXIOM:CLOCK:PASS', 'AXIOM:SMP:WORK:PASS',
            'AXIOM:USER:MEMORY:PASS', 'AXIOM:USER:DEMAND:PASS', 'AXIOM:USER:DEMAND-SHARED:PASS',
            'AXIOM:USER:PROTECT:PASS', 'AXIOM:USER:UNMAP:PASS', 'AXIOM:USER:MAP-RANGES:PASS',
            'AXIOM:USER:FILES:PASS', 'AXIOM:USER:HANDLES:PASS', 'AXIOM:USER:SPAWN-IPC:PASS',
@@ -33,16 +34,19 @@ MARKERS = ['AXIOM:MENU:READY', 'AXIOM:UEFI:EXITED', 'AXIOM:KERNEL:ENTER', 'AXIOM
            'AXIOM:SMP:HARDWARE:PASS', 'AXIOM:MMU:HARDWARE:PASS',
            'AXIOM:MMU:LEVELS:PASS', 'AXIOM:MMU:HIGH:PASS', 'AXIOM:MMU:FRAGMENTED:PASS',
            'AXIOM:MMU:EMERGENCY-RESERVE:PASS', 'AXIOM:MMU:PRESSURE-RECLAIM:PASS',
+           'AXIOM:MMU:GLOBAL-ZERO-RECLAIM:PASS',
            'AXIOM:USER:PREEMPT:PASS', 'AXIOM:USER:YIELD:PASS', 'AXIOM:USER:THREADS:PASS', 'AXIOM:USER:THREAD-JOIN:PASS',
            'AXIOM:USER:MUTEX:PASS',
            'AXIOM:SYNC:PASS',
            'AXIOM:USER:SYSCALL:PASS', 'AXIOM:USER:ISOLATION:PASS',
            'AXIOM:USER:RECLAIM:PASS', 'AXIOM:SCHED:RESIDENT:PASS', 'AXIOM:SCHED:RESIDENT-THREADS:PASS',
-           'AXIOM:SCHED:MIXED:PASS', 'AXIOM:SCHED:IDLE-PENDING:PASS', 'AXIOM:KERNEL:READY']
+           'AXIOM:SCHED:ADMISSION-INBOX:PASS', 'AXIOM:MMU:OWNER-FAULT:PASS', 'AXIOM:MMU:PAGE-DOMAINS:PASS',
+           'AXIOM:SCHED:MIXED:PASS', 'AXIOM:KTHREAD:MANAGED-PREEMPT:PASS',
+           'AXIOM:SCHED:IDLE-PENDING:PASS', 'AXIOM:PROC:OWNER-LIFECYCLE:PASS', 'AXIOM:KERNEL:READY']
 
 
 def run(arch, smoke=False, timeout=120, cpus=2, graphic=False, data_write_disk=None, test_note=None,
-        test_ext=None, crash_home_sector=None, memory_mib=512, min_usable_mib=0, output_dir=None):
+        test_ext=None, crash_home_sector=None, memory_mib=512, min_usable_mib=0, output_dir=None, x86_avx=False):
     if not 1 <= cpus <= 64 or timeout <= 0:
         raise SystemExit('cpus must be 1..64 and timeout must be positive')
     if memory_mib <= 0 or not 0 <= min_usable_mib <= memory_mib or (min_usable_mib and not smoke):
@@ -63,12 +67,21 @@ def run(arch, smoke=False, timeout=120, cpus=2, graphic=False, data_write_disk=N
     esp = artifacts / 'esp.img'
     root = artifacts / 'root.ext4'
     markers = list(MARKERS)
+    if x86_avx:
+        if arch != 'x86_64':
+            raise SystemExit('--x86-avx requires --arch=x86_64')
+        markers.append('AXIOM:CPU:AVX-CONTEXT:PASS')
     if cpus > 1:
         markers.append('AXIOM:USER:SMP:PASS')
         markers.append('AXIOM:SCHED:REMOTE-SPAWN:PASS')
         markers.append('AXIOM:SCHED:BALANCE:PASS')
         markers.append('AXIOM:SCHED:BALANCE-BUSY:PASS')
         markers.append('AXIOM:MMU:IPI-SHOOTDOWN:PASS')
+        markers.append('AXIOM:MMU:REMOTE-RECLAIM:PASS')
+        markers.append('AXIOM:MMU:REMOTE-VM:PASS')
+        markers.append('AXIOM:MMU:REMOTE-THREAD-STACK:PASS')
+        markers.append('AXIOM:VFS:REMOTE-COPY-OUT:PASS')
+        markers.append('AXIOM:PROC:REMOTE-LIFECYCLE:PASS')
         markers.append('AXIOM:KTHREAD:MIGRATE:PASS')
         markers.append('AXIOM:USER:MIGRATE:PASS')
         markers.append('AXIOM:VFS:IRQ-REMOTE:PASS')
@@ -128,6 +141,8 @@ def run(arch, smoke=False, timeout=120, cpus=2, graphic=False, data_write_disk=N
              '-object', 'rng-builtin,id=entropy', '-device', 'virtio-rng-pci,disable-legacy=on,rng=entropy']
     if arch == 'aarch64':
         args += ['-cpu', 'cortex-a72']
+    elif x86_avx:
+        args += ['-cpu', 'max']
     if not graphic:
         args += ['-display', 'none']
     args += ['-serial', 'stdio']
@@ -249,7 +264,8 @@ if __name__ == '__main__':
     parser.add_argument('--test-ext', choices=('create', 'remove', 'replay', 'crash', 'recover'))
     parser.add_argument('--crash-home-sector', type=int)
     parser.add_argument('--output-dir', type=Path, help='place QEMU state and logs in a separate directory')
+    parser.add_argument('--x86-avx', action='store_true', help='require the AVX context probe on x86-64')
     args = parser.parse_args()
     raise SystemExit(run(args.arch, args.test, args.timeout, args.cpus, args.graphic, args.data_write_disk,
                          args.test_note, args.test_ext, args.crash_home_sector, args.memory_mib, args.min_usable_mib,
-                         args.output_dir))
+                         args.output_dir, args.x86_avx))
