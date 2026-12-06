@@ -1,3 +1,4 @@
+with AxiomOS.Architecture;
 with AxiomOS.HAL.Console;
 with AxiomOS.HAL.CPU;
 with AxiomOS.IO.Handles;
@@ -11,7 +12,7 @@ package body AxiomOS.Kernel.Storage_Console is
    Slot_Path : constant String := "/etc/user-note";
    Slot_Size : constant := 128;
    Help : constant String := "show | save TEXT | read PATH OFFSET COUNT | write PATH OFFSET TEXT | " &
-     "create PATH | grow PATH LENGTH | remove PATH | halt";
+     "create PATH | grow PATH LENGTH | remove PATH | uname -a | halt";
    procedure Read_Line (Line : out String; Length : out Natural; Valid : out Boolean) is
       Byte : U32;
    begin
@@ -147,6 +148,8 @@ package body AxiomOS.Kernel.Storage_Console is
          Read_Line (Line, Length, Valid);
          if not Valid then HAL.Console.Line ("line too long");
          elsif Line (1 .. Length) = "halt" then return;
+         elsif Line (1 .. Length) = "uname -a" then
+            HAL.Console.Line ("AxiomOS " & Architecture.Name & " 0.1.0-dev AxiomOS");
          elsif Line (1 .. Length) = "show" then
             Transfer (Table, Slot_Path, 0, Data, False, True, "");
          elsif Length >= 5 and then Line (1 .. 5) = "save " then
