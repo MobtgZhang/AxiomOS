@@ -1,4 +1,5 @@
 with AxiomOS.Firmware.ACPI;
+with AxiomOS.Firmware.ACPI.Tables;
 with AxiomOS.HAL.Secondary;
 with AxiomOS.HAL.Discovery;
 with AxiomOS.HAL.Clock;
@@ -68,8 +69,12 @@ package body AxiomOS.SMP.Bringup is
       HAL.Discovery.Enumerate (Info, List, Result);
       if Result /= Success then return; end if;
       if List.Count = 0 then Result := Not_Found; return; end if;
+      Firmware.ACPI.Tables.Read_Localities (Info.ACPI, List);
       for I in 0 .. List.Count - 1 loop
-         if List.CPUs (I).Hardware_Id = BSP then Found_BSP := True; end if;
+         if List.CPUs (I).Hardware_Id = BSP then
+            Found_BSP := True;
+            CPUs.CPUs (CPUs.Bootstrap).Locality := List.CPUs (I).Locality;
+         end if;
       end loop;
       if not Found_BSP then Result := Corrupt; return; end if;
       if List.Count > 1 then
@@ -80,6 +85,7 @@ package body AxiomOS.SMP.Bringup is
          if List.CPUs (I).Hardware_Id /= BSP then
             Topology.Register_CPU (CPUs, List.CPUs (I).Hardware_Id, False, Index, Result);
             if Result /= Success then return; end if;
+            CPUs.CPUs (Index).Locality := List.CPUs (I).Locality;
             Memory.Physical.Allocate (Pages, 1, Page_Size, Memory.Physical.Kernel, Context, Result);
             if Result /= Success then return; end if;
             Memory.Physical.Allocate (Pages, Scheduler_Stack_Pages, Page_Size, Memory.Physical.Kernel, Stack, Result);

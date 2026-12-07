@@ -19,14 +19,18 @@ package body AxiomOS.Process.Table is
       return Slot;
    end Resolve;
    procedure Create (State : in out Manager; Parent : PID; Identity : Credentials;
-                     Id : out PID; Result : out Status) is
+                     Id : out PID; Result : out Status;
+                     First_Slot : Positive := 1; Slot_Stride : Positive := 1) is
    begin
       Id := Kernel_PID;
+      if First_Slot > Max_Processes or else Slot_Stride > Max_Processes then
+         Result := Invalid_Argument; return;
+      end if;
       if Parent /= Kernel_PID and then Resolve (State, Parent) = 0 then
          Result := Not_Found; return;
       end if;
-      for I in State.Entries'Range loop
-         if State.Entries (I).State = Unused and then
+      for I in First_Slot .. Max_Processes loop
+         if (I - First_Slot) mod Slot_Stride = 0 and then State.Entries (I).State = Unused and then
            State.Entries (I).Generation /= 0
          then
             declare

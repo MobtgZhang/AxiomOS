@@ -4,8 +4,10 @@ package AxiomOS.SMP with Preelaborate is
    subtype CPU_Index is Natural range 0 .. Max_CPUs - 1;
    type CPU_State is (Absent, Offline, Starting, Online, Failed);
    type Run_Queue is array (Positive range 1 .. 32) of U32;
+   Unknown_Locality : constant U64 := U64'Last;
    type CPU_Record is record
       Hardware_Id : U64 := 0;
+      Locality : U64 := Unknown_Locality;
       State : CPU_State := Absent;
       Deadline : U64 := 0;
       Queue : Run_Queue := (others => 0);

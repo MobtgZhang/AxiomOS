@@ -130,8 +130,9 @@ package body AxiomOS.Jobs is
       for I in State.Entries'Range loop
          if State.Entries (I).State = Held then
             Queued := True;
-            Fits := State.Page_Limit = 0 or else
-              State.Reserved + State.Entries (I).Pages <= State.Page_Limit;
+            Fits := State.Entries (I).Pages <= U64'Last - State.Reserved and then
+              (State.Page_Limit = 0 or else (State.Reserved <= State.Page_Limit and then
+                State.Entries (I).Pages <= State.Page_Limit - State.Reserved));
             if Fits and then State.Entries (I).Domain /=
               U64 (Process.Domains.No_Domain)
             then

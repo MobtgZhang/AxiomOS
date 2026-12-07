@@ -95,6 +95,18 @@ package body Test_Process is
       pragma Assert (S = Success and Code = 42 and Process.Table.Resolve (Processes, Id) = 0);
       Process.Table.Create (Processes, Process.Kernel_PID, (1000, 1000), Next, S);
       pragma Assert (S = Success and Next /= Id);
+      Process.Table.Initialize (Processes);
+      for Slot in 1 .. Process.Max_Processes / 4 loop
+         Process.Table.Create (Processes, Process.Kernel_PID, (1000, 1000), Id, S,
+                               First_Slot => 2, Slot_Stride => 4);
+         pragma Assert (S = Success and Process.Table.Slot_Of (Id) = 2 + 4 * (Slot - 1));
+      end loop;
+      Process.Table.Create (Processes, Process.Kernel_PID, (1000, 1000), Next, S,
+                            First_Slot => 2, Slot_Stride => 4);
+      pragma Assert (S = No_Space and Next = Process.Kernel_PID);
+      Process.Table.Create (Processes, Process.Kernel_PID, (1000, 1000), Next, S,
+                            First_Slot => 3, Slot_Stride => 4);
+      pragma Assert (S = Success and Process.Table.Slot_Of (Next) = 3);
       Ada.Text_IO.Put_Line ("PASS processes, syscall I/O, user pointers, permissions, exit/wait, stale PID");
    end Run;
 end Test_Process;

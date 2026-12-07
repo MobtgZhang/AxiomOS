@@ -12,7 +12,7 @@ with AxiomOS.Process;
 with AxiomOS.Process.Domains;
 package AxiomOS.Jobs with Preelaborate is
    Max_Jobs : constant := 8;
-   Max_Program : constant := 31;
+   Max_Program : constant := 127;
 
    type Job_Id is new U64;
    No_Job : constant Job_Id := 0;

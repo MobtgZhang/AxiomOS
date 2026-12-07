@@ -1,5 +1,15 @@
 package body AxiomOS.SMP.Topology is
    use type U64;
+   function Distance_Rank (State : Manager; Source, Target : CPU_Index) return Natural is
+      Home : constant U64 := State.CPUs (Source).Locality;
+      Peer : constant U64 := State.CPUs (Target).Locality;
+   begin
+      if Source = Target then return 0;
+      elsif Home = Unknown_Locality or else Peer = Unknown_Locality then return 2;
+      elsif Home = Peer then return 1;
+      else return 3;
+      end if;
+   end Distance_Rank;
    procedure Register_CPU (State : in out Manager; Hardware_Id : U64;
                            Bootstrap : Boolean; CPU : out CPU_Index;
                            Result : out Status) is

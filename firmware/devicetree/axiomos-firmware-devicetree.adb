@@ -55,6 +55,7 @@ package body AxiomOS.Firmware.DeviceTree is
    end Timebase;
    procedure CPUs (Base : U64; List : out ACPI.Topology; Result : out Status) is
       Total, Struct, Strings, End_Struct, End_Strings, Cursor, Token, Size, Name, Id : U64;
+      Locality : U64 := ACPI.Unknown_Locality;
       Depth : Natural := 0;
       CPU_Depth : Natural := 0;
       Cells : U64 := 1;
@@ -93,6 +94,7 @@ package body AxiomOS.Firmware.DeviceTree is
                if Equals (Cursor, End_Struct, "cpus") then CPU_Depth := Depth;
                elsif CPU_Depth > 0 and then Depth = CPU_Depth + 1 then
                   Candidate := False; Disabled := False; Has_Id := False; Id := 0;
+                  Locality := ACPI.Unknown_Locality;
                end if;
                while Cursor < End_Struct and then Raw.Load8 (Cursor) /= 0 loop Cursor := Cursor + 1; end loop;
                if Cursor = End_Struct then return; end if;
@@ -105,7 +107,8 @@ package body AxiomOS.Firmware.DeviceTree is
                   for I in 0 .. List.Count - 1 loop
                      if List.CPUs (I).Hardware_Id = Id then return; end if;
                   end loop;
-                  List.CPUs (List.Count) := (Id, True); List.Count := List.Count + 1;
+                  List.CPUs (List.Count) := (Hardware_Id => Id, Enabled => True, Locality => Locality, others => <>);
+                  List.Count := List.Count + 1;
                end if;
                if Depth = CPU_Depth then CPU_Depth := 0; end if;
                Depth := Depth - 1;
@@ -129,6 +132,8 @@ package body AxiomOS.Firmware.DeviceTree is
                      Id := BE32 (Cursor);
                      if Cells = 2 then Id := Id * 2 ** 32 + BE32 (Cursor + 4); end if;
                      Has_Id := True;
+                  elsif Equals (Name, End_Strings, "numa-node-id") and then Size = 4 then
+                     Locality := BE32 (Cursor);
                   end if;
                end if;
                Cursor := (Cursor + Size + 3) / 4 * 4;

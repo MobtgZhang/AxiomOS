@@ -5,7 +5,8 @@ package AxiomOS.Process.Table with Preelaborate is
    function Identifier (State : Manager; Slot : Positive) return PID;
    function Resolve (State : Manager; Id : PID) return Natural;
    procedure Create (State : in out Manager; Parent : PID; Identity : Credentials;
-                     Id : out PID; Result : out Status);
+                     Id : out PID; Result : out Status;
+                     First_Slot : Positive := 1; Slot_Stride : Positive := 1);
    procedure Make_Ready (State : in out Manager; Id : PID; Entry_Point,
                          Stack_Top : U64; Result : out Status);
    procedure Start (State : in out Manager; Id : PID; Result : out Status);

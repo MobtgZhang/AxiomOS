@@ -159,6 +159,14 @@ begin
       pragma Assert (S = Success and Large = Base + 7 * Page_Size and PMM.Available = 0);
       Memory.Physical.Release (PMM, Entire, 32, S);
       pragma Assert (S = Success and PMM.Available = 32);
+      Memory.Physical.Allocate_Below (PMM, 3, 2 * Page_Size, Base + 10 * Page_Size, Memory.Physical.Kernel, Large, S,
+                                      Minimum => Base + 6 * Page_Size + 1);
+      pragma Assert (S = Out_Of_Memory and Large = 0 and PMM.Available = 32);
+      Memory.Physical.Allocate_Below (PMM, 3, 2 * Page_Size, Base + 11 * Page_Size, Memory.Physical.Kernel, Large, S,
+                                      Minimum => Base + 6 * Page_Size + 1);
+      pragma Assert (S = Success and Large = Base + 8 * Page_Size and PMM.Available = 29);
+      Memory.Physical.Release (PMM, Large, 3, S);
+      pragma Assert (S = Success and PMM.Available = 32);
    end;
    Ada.Text_IO.Put_Line ("PASS physical size classes, bounded aligned DMA and cross-class coalescing");
 
@@ -204,6 +212,13 @@ begin
    Scheduler.Run_Queues.Dequeue (CPUs, C, T, S);
    pragma Assert (S = Would_Block);
    SMP.Topology.Register_CPU (CPUs, 2, False, C, S);
+   pragma Assert (SMP.Topology.Distance_Rank (CPUs, 0, 0) = 0);
+   pragma Assert (SMP.Topology.Distance_Rank (CPUs, 0, 1) = 2);
+   CPUs.CPUs (0).Locality := 8;
+   CPUs.CPUs (1).Locality := 9;
+   CPUs.CPUs (2).Locality := 8;
+   pragma Assert (SMP.Topology.Distance_Rank (CPUs, 0, 2) = 1);
+   pragma Assert (SMP.Topology.Distance_Rank (CPUs, 0, 1) = 3);
    SMP.Startup.Begin_Start (CPUs, C, 10, 20, S);
    SMP.Startup.Expire (CPUs, 30);
    pragma Assert (CPUs.CPUs (C).State = SMP.Failed);
