@@ -2,26 +2,28 @@
 
 AxiomOS is a freestanding operating system written primarily in Ada 2022 and built with Alire, GNAT and GPRbuild. It develops its own kernel architecture: scheduling, memory and VFS policy live in `kernel/`, portable HAL contracts in `hal/`, ISA mechanisms in `arch/<isa>/`, and QEMU board discovery in `platform/`.
 
-The **multikernel** design gives each CPU its own run queue and bounded admission, reply and memory inboxes. An address space has a stable home CPU for ELF installation, demand faults, VM syscalls, user-buffer access, stack reclamation and teardown. Resident page tables and backing frames come from home-CPU pools. Each process slot has a gate for publishing and quiescing its hardware root. The boot CPU owns resident VFS and handle state and coordinates image staging, read offset commits and exit cleanup. The process and VM lock still protects shared process, thread-group and IPC metadata and parts of the runtime VM path. See the [ownership and messaging decision](docs/adr/0003-multikernel-ownership.md).
+The **multikernel** design gives each participating CPU separate idle and dispatch page-table roots. Private mappings hold the CPU's resident thread records, saved registers, EEVDF run queue, continuations, and guarded scheduler and trap stacks. Each process owner keeps thread-group membership, joins, mutex queues, child indexes, and mailboxes in its own mapping. CPUs share an explicit transport window for bounded messages, generation-tagged request tokens, load summaries, and TLB coordination. A thread can move between execution CPUs without moving its process owner. When multiple CPUs participate, a secondary CPU owns resident VFS work; the boot CPU still receives the hardware block interrupt and forwards completion wakeups.
+
+The linked kernel image and much of the direct map are still shared. `Process_VM_Guard` still protects shared process slots, PID recycling, and parts of VM. The private mappings enforce ownership conventions; they are not security boundaries between mutually untrusted supervisor code. See the [ownership and messaging decision](docs/adr/0003-multikernel-ownership.md).
 
 The native UEFI loader starts an independently linked Ada kernel. After `ExitBootServices`, the kernel initializes physical memory and hardware page tables, binds VirtIO devices, mounts the default read-only EXT4 system volume, and starts static Ada userspace on the resident scheduler.
 
 ## Validated targets
 
-x86-64, AArch64, RISC-V64 and LoongArch64 use the same common kernel code and separate HAL backends. All four pass cross-builds and single-vCPU and four-vCPU UEFI/QEMU acceptance, including mixed scheduling, inbox draining, parked fault retry, VM syscalls from migrated threads and read copy-out by the address-space owner. The four-vCPU runs use 1 GiB of guest RAM and verify at least 900 MiB of allocatable physical memory. EXT persistence and crash recovery have separate test suites. Physical hardware is not covered by these tests.
+x86-64, AArch64, RISC-V64, and LoongArch64 share the common kernel code and use separate HAL backends. All four pass cross-builds and UEFI/QEMU acceptance with one and four vCPUs. The four-vCPU runs check private page-table views, cross-owner `wait` and IPC, opt-in fiber migration at yield, and block completion wakeups on the VFS service CPU. They also check that at least 900 MiB of a 1 GiB guest is allocatable. A separate x86-64 run checks AVX state preservation and two firmware locality domains. EXT persistence and crash recovery have separate test suites. These tests do not cover physical hardware.
 
 ### Guest `uname -a` screenshots
 
-Each screenshot captures `uname -a` in the AxiomOS serial console of a four-vCPU QEMU guest.
+Each image shows the actual `uname -a` command and reply captured from a four-vCPU UEFI/QEMU guest and rendered from its serial transcript. The command reports the AxiomOS build version and the guest architecture, not the host operating system.
 
 <table>
   <tr>
-    <td align="center" width="50%"><strong>x86-64</strong><br><img src="assets/uname-x86_64.png" alt="AxiomOS x86_64 0.1.0-dev AxiomOS" width="430"></td>
-    <td align="center" width="50%"><strong>AArch64</strong><br><img src="assets/uname-aarch64.png" alt="AxiomOS aarch64 0.1.0-dev AxiomOS" width="430"></td>
+    <td align="center" width="50%"><strong>x86-64</strong><br><img src="assets/uname-x86_64.png" alt="uname -a: AxiomOS x86_64 0.1.0-dev AxiomOS" width="420"></td>
+    <td align="center" width="50%"><strong>AArch64</strong><br><img src="assets/uname-aarch64.png" alt="uname -a: AxiomOS aarch64 0.1.0-dev AxiomOS" width="420"></td>
   </tr>
   <tr>
-    <td align="center" width="50%"><strong>RISC-V64</strong><br><img src="assets/uname-riscv64.png" alt="AxiomOS riscv64 0.1.0-dev AxiomOS" width="430"></td>
-    <td align="center" width="50%"><strong>LoongArch64</strong><br><img src="assets/uname-loongarch64.png" alt="AxiomOS loongarch64 0.1.0-dev AxiomOS" width="430"></td>
+    <td align="center" width="50%"><strong>RISC-V64</strong><br><img src="assets/uname-riscv64.png" alt="uname -a: AxiomOS riscv64 0.1.0-dev AxiomOS" width="420"></td>
+    <td align="center" width="50%"><strong>LoongArch64</strong><br><img src="assets/uname-loongarch64.png" alt="uname -a: AxiomOS loongarch64 0.1.0-dev AxiomOS" width="420"></td>
   </tr>
 </table>
 
@@ -41,9 +43,10 @@ Enter `uname -a` at the `axiom>` prompt. This command belongs to the opt-in seri
 
 | Subsystem | Current support | Limits |
 | --- | --- | --- |
-| Scheduling and SMP | Resident per-CPU EEVDF queues schedule both user threads and kernel fibers. The destination CPU admits remote work from its FIFO inbox. User threads support `spawn`/`wait`, bounded parent-child IPC, yield, join and explicit migration. Kernel fibers support sleeping mutexes and timer preemption outside IRQ-masked sections. The four HALs preserve baseline FP/SIMD state where supported; x86-64 also preserves AVX state on supported CPUs. | Kernel preemption does not extend to arbitrary syscalls or VFS continuations. Automatic donation moves saved user contexts at switch boundaries; it does not migrate fibers or use CPU topology. Other extended vector states are not supported. |
-| Memory | Four-level hardware page tables, W^X, demand-paged anonymous mappings backed by scattered frames, partial unmap and protection changes. TLB shootdowns quiesce user roots before changes or frame reuse. Resident user pools support bounded zero-page reclaim within each allocation domain. | The boot allocator imports RAM in the 4 GiB identity window. Resident pools have fixed budgets. General reclaim, swap, copy-on-write, file-backed mappings and page cache remain future work. |
-| Drivers and I/O | PCI enumeration precedes driver matching and startup. VirtIO Block and Entropy share a coherent identity-mapped DMA interface and PCI queue IRQ dispatch on the boot CPU. A block completion wakes the VFS continuation. The address-space owner revalidates read destinations and copies the data. The boot CPU advances the handle offset only after successful copy-out. | One cross-block read can submit two requests in flight. Separate VFS continuations are serialized. General IRQ allocation, non-coherent DMA and IOMMU support remain future work. |
+| Scheduling and SMP | Per-CPU EEVDF queues schedule user threads and kernel fibers. Destination CPUs admit remote work from FIFO inboxes. The scheduler prefers nearby CPUs at equal load. Opt-in fibers can migrate at an eligible yield; by default they stay pinned. The four HALs preserve baseline FP/SIMD state where supported; x86-64 also preserves AVX on supported CPUs. | No periodic topology rebalancer. Kernel preemption does not extend to arbitrary syscalls or VFS continuations. Timer-interrupted fiber continuations are not migrated. Other extended vector states are not supported. |
+| Job placement | Resident `spawn` uses per-owner PID shards and job managers, bounded retries, and separate execution placement. Job selection compares load, available pages and firmware locality in that order. Owners release job reservations, destroy address spaces and publish exit after handle closure. | Admission estimates startup pages; it is not a lifetime memory quota or a public batch-job API. Page pools are not physically NUMA-placed. |
+| Memory | Four-level hardware page tables, CPU-private scheduler and process endpoint mappings, a shared transport window, W^X, and demand-paged anonymous mappings. TLB shootdowns quiesce logical user roots before mapping changes or frame reuse. Resident pools support bounded zero-page reclaim within each allocation domain. | The boot allocator imports RAM in the 4 GiB identity window. Resident pools have fixed budgets. General reclaim, swap, copy-on-write, file-backed mappings and page cache remain future work. |
+| Drivers and I/O | PCI enumeration precedes driver matching and startup. VirtIO Block and Entropy share a coherent identity-mapped DMA interface. The boot CPU receives the hardware block IRQ and forwards completion notification to the VFS owner. The address-space owner validates and copies read data; the VFS owner commits the offset only after successful copy-out. | One cross-block read can submit two requests in flight. Separate VFS continuations are serialized. Hardware IRQs are not rerouted to the service CPU. General IRQ allocation, non-coherent DMA and IOMMU support remain future work. |
 | VFS and storage | Read-only FAT16/FAT32/NTFS and EXT2/3/4; writable `tmpfs`; mount routing, generation-tagged handles and independent stream offsets. Opt-in EXT2/3/4 overwrites flush before returning. EXT3/4 also support bounded file creation, growth, removal and replay of committed internal journal transactions across block groups. | Metadata transactions touch at most four active block groups and require supported on-disk layouts. EXT2 and ordinary overwrites are not crash-atomic. External journals are unsupported; recovery has not been verified on physical devices. |
 
 See the [syscall ABI](docs/abi.md), [locking and CPU context](docs/locking.md), [memory management](docs/memory.md), [filesystem limits](docs/filesystems.md), and [platform acceptance matrix](docs/platform-support.md) for details.
@@ -65,7 +68,7 @@ To run one target directly:
     python3 scripts/run-qemu.py --arch=riscv64 --cpus=4 --test
     python3 scripts/run-qemu.py --arch=loongarch64 --cpus=4 --test
 
-The unified test script accepts `--arch=<target>`, `--cpus=<count>`, `--timeout=<seconds>` and `--host-only`. Use `--memory-mib=1024 --min-usable-mib=900` with `scripts/run-qemu.py` to repeat the larger-memory check. On x86-64, add `--x86-avx` to exercise the XSAVE path and verify the upper halves of the YMM registers. Generated images and serial logs are kept under `build/` and ignored by Git.
+The unified test script accepts `--arch=<target>`, `--cpus=<count>`, `--timeout=<seconds>` and `--host-only`. Use `--memory-mib=1024 --min-usable-mib=900` with `scripts/run-qemu.py` to repeat the larger-memory check. On x86-64, add `--x86-numa` with four vCPUs to verify SRAT locality discovery, or `--x86-avx` to verify the upper halves of the YMM registers. Generated images and serial logs are kept under `build/` and ignored by Git.
 
 ## Storage checks
 
