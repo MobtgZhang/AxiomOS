@@ -95,6 +95,10 @@ axiom_context_setup:
     csrwr $a0, 0x31
     csrwr $zero, 0x30
     jr $ra
+.global axiom_context_bind
+axiom_context_bind:
+    csrwr $a0, 0x31
+    jr $ra
 .global axiom_context_cpu
 axiom_context_cpu:
     csrrd $a0, 0x31

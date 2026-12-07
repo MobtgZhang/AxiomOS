@@ -81,6 +81,11 @@ axiom_context_setup:
     ret
 1:  mov x0, #0
     ret
+.global axiom_context_bind
+axiom_context_bind:
+    msr tpidr_el1, x0
+    isb
+    ret
 .global axiom_context_cpu
 axiom_context_cpu:
     mrs x0, tpidr_el1

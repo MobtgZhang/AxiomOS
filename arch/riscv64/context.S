@@ -68,6 +68,10 @@ axiom_context_setup:
     csrw sie, zero
     mv tp, a0
     ret
+.global axiom_context_bind
+axiom_context_bind:
+    mv tp, a0
+    ret
 .global axiom_context_cpu
 axiom_context_cpu:
     ld a0, 16(tp)

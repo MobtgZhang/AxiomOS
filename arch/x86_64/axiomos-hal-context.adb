@@ -23,6 +23,16 @@ package body AxiomOS.HAL.Context is
    Device_Fault_Stub : aliased U8 with Import, External_Name => "axiom_device_fault_stub";
    procedure Load_Tables (GDT, IDT, Local : U64)
      with Import, Convention => C, External_Name => "axiom_load_tables";
+   procedure Bind_Local (Local : U64)
+     with Import, Convention => C, External_Name => "axiom_context_bind";
+   procedure Rebind (Kernel_Stack, CPU : U64; Local : aliased in out Local_State) is
+      TSS : Bytes renames Tables (SMP.CPU_Index (CPU)).TSS;
+   begin
+      Local.Trap_Stack := Kernel_Stack;
+      Local.Logical_CPU := CPU;
+      Raw.Store64 (Raw.Number (TSS'Address) + 4, Kernel_Stack);
+      Bind_Local (Raw.Number (Local'Address));
+   end Rebind;
    procedure Initialize (Kernel_Stack, CPU : U64; Local : aliased in out Local_State; Result : out Status) is
       Descriptors : CPU_Tables renames Tables (SMP.CPU_Index (CPU));
       GDT : Bytes renames Descriptors.GDT;

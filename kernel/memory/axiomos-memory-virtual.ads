@@ -1,7 +1,9 @@
 with AxiomOS.Types; use AxiomOS.Types;
 package AxiomOS.Memory.Virtual with Preelaborate is
    use type U64;
-   User_Limit : constant U64 := 16#0000_7FFF_FFFF_FFFF#;
+   Lower_Half_Limit : constant U64 := 16#0000_7FFF_FFFF_FFFF#;
+   Owner_Window : constant U64 := 255 * 2 ** 39;
+   User_Limit : constant U64 := Owner_Window - 1;
    type Permissions is record
       Readable : Boolean := True;
       Writable, Executable, User, Device : Boolean := False;

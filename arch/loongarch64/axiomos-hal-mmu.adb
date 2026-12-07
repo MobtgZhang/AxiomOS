@@ -16,10 +16,13 @@ package body AxiomOS.HAL.MMU is
    end New_Table;
    procedure Create (Pages : in out Memory.Physical.Allocator;
                      Info : Boot.Protocol.Boot_Info; Root : out U64;
-                     Result : out Status) is
+                     Result : out Status; Identity_Hole : U64 := 0) is
       Directory, L1, L0, P, Flags : U64;
    begin
       Root := 0;
+      if not Aligned (Identity_Hole, Identity_Block) or else Identity_Hole > Kernel_Identity_Limit - Owner_Identity_Hole then
+         Result := Invalid_Argument; return;
+      end if;
       if Info.Kernel_Base >= 2 ** 32 then Result := Unsupported; return; end if;
       New_Table (Pages, Root, Result);
       if Result /= Success then
@@ -37,19 +40,20 @@ package body AxiomOS.HAL.MMU is
          end if;
          Raw.Store64 (Directory + U64 (G) * 8, L1);
          for I in 0 .. 511 loop
-            New_Table (Pages, L0, Result);
-            if Result /= Success then
-               Destroy (Pages, Root); Root := 0; return;
-            end if;
-            Raw.Store64 (L1 + U64 (I) * 8, L0);
-            for J in 0 .. 511 loop
-               P := U64 (G) * 2 ** 30 + U64 (I) * 2 ** 21 + U64 (J) * 4096;
-               Flags := NX or 16#13#; -- Valid, dirty, PLV0, coherent cached
-               if P >= 16#10000000# and P < 16#80000000# then
-                  Flags := NX or 3; -- MMIO aperture, strongly ordered
+            P := U64 (G) * 2 ** 30 + U64 (I) * Identity_Block;
+            if Identity_Hole = 0 or else P < Identity_Hole or else P >= Identity_Hole + Owner_Identity_Hole then
+               New_Table (Pages, L0, Result);
+               if Result /= Success then
+                  Destroy (Pages, Root); Root := 0; return;
                end if;
-               Raw.Store64 (L0 + U64 (J) * 8, P or Flags);
-            end loop;
+               Raw.Store64 (L1 + U64 (I) * 8, L0);
+               for J in 0 .. 511 loop
+                  Flags := NX or 16#13#;
+                  if P >= 16#10000000# and P < 16#80000000# then Flags := NX or 3; end if;
+                  Raw.Store64 (L0 + U64 (J) * 8, P or Flags);
+                  P := P + Page_Size;
+               end loop;
+            end if;
          end loop;
       end loop;
       Result := Success;
@@ -62,7 +66,8 @@ package body AxiomOS.HAL.MMU is
    begin
       Result := Invalid_Argument;
       if Root = 0 or else not Aligned (Root, Page_Size) or else
-        Physical_Base >= 2 ** 48 or else Virtual_Base > Memory.Virtual.User_Limit or else
+        Physical_Base >= 2 ** 48 or else Virtual_Base > Memory.Virtual.Lower_Half_Limit or else
+        (Rights.User and then Virtual_Base > Memory.Virtual.User_Limit) or else
         not Aligned (Virtual_Base, 4096) or else not Aligned (Physical_Base, 4096)
         or else not Rights.Readable or else (Rights.Writable and Rights.Executable)
         or else (Rights.Device and Rights.Executable)
@@ -92,7 +97,7 @@ package body AxiomOS.HAL.MMU is
    begin
       Physical_Base := 0; Rights := (others => False); Result := Invalid_Argument;
       if Root = 0 or else not Aligned (Root, Page_Size) or else
-        Virtual_Base > Memory.Virtual.User_Limit then return; end if;
+        Virtual_Base > Memory.Virtual.Lower_Half_Limit then return; end if;
       for Level in reverse 0 .. 3 loop
          D := Raw.Load64 (Table + (Interfaces.Shift_Right (Virtual_Base, 12 + Level * 9) and 511) * 8);
          if D = 0 then Result := Not_Found; return; end if;

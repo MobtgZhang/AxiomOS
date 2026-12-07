@@ -16,10 +16,13 @@ package body AxiomOS.HAL.MMU is
    end New_Table;
    procedure Create (Pages : in out Memory.Physical.Allocator;
                      Info : Boot.Protocol.Boot_Info; Root : out U64;
-                     Result : out Status) is
-      L1, L2, Flags : U64;
+                     Result : out Status; Identity_Hole : U64 := 0) is
+      L1, L2, Flags, Base : U64;
    begin
       Root := 0;
+      if not Aligned (Identity_Hole, Identity_Block) or else Identity_Hole > Kernel_Identity_Limit - Owner_Identity_Hole then
+         Result := Invalid_Argument; return;
+      end if;
       if Info.Kernel_Base >= 2 ** 32 then Result := Unsupported; return; end if;
       New_Table (Pages, Root, Result);
       if Result /= Success then
@@ -39,8 +42,10 @@ package body AxiomOS.HAL.MMU is
          Flags := XN or 16#701#; -- AF, inner shareable, privileged RW
          if G = 0 then Flags := XN or 16#405#; end if; -- Device-nGnRnE
          for I in 0 .. 511 loop
-            Raw.Store64 (L2 + U64 (I) * 8,
-                         (U64 (G) * 2 ** 30 + U64 (I) * 2 ** 21) or Flags);
+            Base := U64 (G) * 2 ** 30 + U64 (I) * Identity_Block;
+            if Identity_Hole = 0 or else Base < Identity_Hole or else Base >= Identity_Hole + Owner_Identity_Hole then
+               Raw.Store64 (L2 + U64 (I) * 8, Base or Flags);
+            end if;
          end loop;
       end loop;
       Result := Success;
@@ -53,10 +58,11 @@ package body AxiomOS.HAL.MMU is
    begin
       Result := Invalid_Argument;
       if Root = 0 or else not Aligned (Root, Page_Size) or else
-        Physical_Base >= 2 ** 48 or else Virtual_Base >= 2 ** 48 or else
+        Physical_Base >= 2 ** 48 or else Virtual_Base > Memory.Virtual.Lower_Half_Limit or else
+        (Rights.User and then Virtual_Base > Memory.Virtual.User_Limit) or else
         not Aligned (Virtual_Base, 4096) or else not Aligned (Physical_Base, 4096)
         or else not Rights.Readable or else (Rights.Writable and Rights.Executable)
-        or else (Rights.Device and Rights.Executable) or else Virtual_Base >= 2 ** 48
+        or else (Rights.Device and Rights.Executable)
       then return; end if;
       for Level in reverse 1 .. 3 loop
          Slot := Table + (Interfaces.Shift_Right (Virtual_Base, 12 + 9 * Level) and 511) * 8;

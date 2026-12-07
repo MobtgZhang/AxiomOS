@@ -10,11 +10,15 @@ package body Test_VMA is
    procedure Run is
       Item : Table;
       S : Status;
+      Last_User_Page : constant U64 := Memory.Virtual.Owner_Window - AxiomOS.Types.Page_Size;
       R_W : constant Memory.Virtual.Permissions :=
         (Readable => True, Writable => True, others => False);
       R_X : constant Memory.Virtual.Permissions :=
         (Readable => True, Executable => True, others => False);
    begin
+      pragma Assert (Memory.Virtual.Valid_Range (Last_User_Page, AxiomOS.Types.Page_Size, True));
+      pragma Assert (not Memory.Virtual.Valid_Range (Last_User_Page, 2 * AxiomOS.Types.Page_Size, True));
+      pragma Assert (not Memory.Virtual.Valid_Range (Memory.Virtual.Owner_Window, AxiomOS.Types.Page_Size, True));
       Initialize (Item);
       pragma Assert (Areas (Item) = 0);
 

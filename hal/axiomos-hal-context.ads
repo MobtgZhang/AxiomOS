@@ -5,6 +5,7 @@ package AxiomOS.HAL.Context is
       Saved_Stack, Trap_Stack, Logical_CPU : U64 := 0;
    end record with Convention => C;
    procedure Initialize (Kernel_Stack, CPU : U64; Local : aliased in out Local_State; Result : out Status);
+   procedure Rebind (Kernel_Stack, CPU : U64; Local : aliased in out Local_State);
    function CPU_Index return U64 renames CPU.Local_Index;
    Max_User_Frame : constant := 272;
    type Extended_Frame is new Bytes (1 .. 832) with Alignment => 64;

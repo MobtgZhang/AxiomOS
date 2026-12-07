@@ -16,10 +16,13 @@ package body AxiomOS.HAL.MMU is
    end New_Table;
    procedure Create (Pages : in out Memory.Physical.Allocator;
                      Info : Boot.Protocol.Boot_Info; Root : out U64;
-                     Result : out Status) is
-      PDPT, PD : U64;
+                     Result : out Status; Identity_Hole : U64 := 0) is
+      PDPT, PD, Base : U64;
    begin
       Root := 0;
+      if not Aligned (Identity_Hole, Identity_Block) or else Identity_Hole > Kernel_Identity_Limit - Owner_Identity_Hole then
+         Result := Invalid_Argument; return;
+      end if;
       if Info.Kernel_Base >= 2 ** 32 or else Info.Stack_Base >= 2 ** 32 then
          Result := Unsupported; return;
       end if;
@@ -41,8 +44,10 @@ package body AxiomOS.HAL.MMU is
          for I in 0 .. 511 loop
             -- Supervisor identity aperture. Split on demand for kernel W^X
             -- and isolated user pages. NX is enabled before activation.
-            Raw.Store64 (PD + U64 (I) * 8,
-                         U64 (G) * 2 ** 30 + U64 (I) * 2 ** 21 + 16#83# + NX);
+            Base := U64 (G) * 2 ** 30 + U64 (I) * Identity_Block;
+            if Identity_Hole = 0 or else Base < Identity_Hole or else Base >= Identity_Hole + Owner_Identity_Hole then
+               Raw.Store64 (PD + U64 (I) * 8, Base + 16#83# + NX);
+            end if;
          end loop;
       end loop;
       Result := Success;
@@ -56,7 +61,8 @@ package body AxiomOS.HAL.MMU is
    begin
       Result := Invalid_Argument;
       if Root = 0 or else not Aligned (Root, Page_Size) or else
-        Physical_Base >= 2 ** 48 or else Virtual_Base > Memory.Virtual.User_Limit or else
+        Physical_Base >= 2 ** 48 or else Virtual_Base > Memory.Virtual.Lower_Half_Limit or else
+        (Rights.User and then Virtual_Base > Memory.Virtual.User_Limit) or else
         not Aligned (Virtual_Base, 4096) or else not Aligned (Physical_Base, 4096)
         or else not Rights.Readable or else (Rights.Writable and Rights.Executable)
         or else (Rights.Device and Rights.Executable)
@@ -97,7 +103,7 @@ package body AxiomOS.HAL.MMU is
    begin
       Physical_Base := 0; Rights := (others => False); Result := Invalid_Argument;
       if Root = 0 or else not Aligned (Root, Page_Size) or else
-        Virtual_Base > Memory.Virtual.User_Limit then return; end if;
+        Virtual_Base > Memory.Virtual.Lower_Half_Limit then return; end if;
       for Level in reverse 0 .. 3 loop
          D := Raw.Load64 (Table + (Interfaces.Shift_Right (Virtual_Base, 12 + Level * 9) and 511) * 8);
          if (D and 1) = 0 then Result := Not_Found; return; end if;

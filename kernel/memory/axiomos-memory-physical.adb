@@ -101,14 +101,14 @@ package body AxiomOS.Memory.Physical is
 
    procedure Allocate_Below (State : in out Allocator; Count : Positive;
                        Alignment, Limit : U64; Kind : Owner;
-                       Address : out U64; Result : out Status) is
-      Run, First, Last : Natural;
-      Base, Start, Padding : U64;
+                       Address : out U64; Result : out Status; Minimum : U64 := 0) is
+      Run, First, Run_End : Natural;
+      Base, Start, Candidate, Padding : U64;
    begin
       Address := 0;
       Result := Invalid_Argument;
       if Kind = Free or else not Power_Of_Two (Alignment) or else
-        Alignment < Page_Size
+        Alignment < Page_Size or else Minimum >= Limit
       then
          return;
       end if;
@@ -122,20 +122,23 @@ package body AxiomOS.Memory.Physical is
          declare
             Area : Region renames State.Regions (I);
          begin
-            if Area.Base < Limit and then Count <= Area.Pages then
+            if Area.Base < Limit and then Area.End_Address > Minimum and then Count <= Area.Pages then
                for Order in Order_Of (Count) .. Order_Of (Area.Pages) loop
                   Run := Area.Heads (Order);
                   while Run /= No_Run loop
-                     Last := Run + Page_At (State, Area, Run).Run.Length;
+                     Run_End := Run + Page_At (State, Area, Run).Run.Length;
                      Base := Area.Base + U64 (Run) * Page_Size;
-                     Padding := (Alignment - Base mod Alignment) mod Alignment;
-                     if Padding / Page_Size + U64 (Count) <= U64 (Last - Run) then
-                        Start := Base + Padding;
-                        if Start < Limit and then U64 (Count) <= (Limit - Start) / Page_Size then
-                           First := Run + Natural (Padding / Page_Size);
+                     Candidate := U64'Max (Base, Minimum);
+                     Padding := (Alignment - Candidate mod Alignment) mod Alignment;
+                     if Candidate < Limit and then Padding < Limit - Candidate then
+                        Start := Candidate + Padding;
+                        Padding := (Start - Base) / Page_Size;
+                        if Padding + U64 (Count) <= U64 (Run_End - Run) and then
+                          U64 (Count) <= (Limit - Start) / Page_Size then
+                           First := Run + Natural (Padding);
                            Remove_Run (State, Area, Run);
-                           if First + Count < Last then
-                              Push_Run (State, Area, First + Count, Last - First - Count);
+                           if First + Count < Run_End then
+                              Push_Run (State, Area, First + Count, Run_End - First - Count);
                            end if;
                            if Run < First then Push_Run (State, Area, Run, First - Run); end if;
                            for Index in First .. First + Count - 1 loop

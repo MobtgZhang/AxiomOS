@@ -77,6 +77,14 @@ axiom_load_tables:
     or $8, %rax
     mov %rax, %cr0
     ret
+.global axiom_context_bind
+axiom_context_bind:
+    mov %rcx, %rax
+    mov %rcx, %rdx
+    shr $32, %rdx
+    mov $0xc0000101, %ecx
+    wrmsr
+    ret
 .global axiom_context_cpu
 axiom_context_cpu:
     mov %gs:16, %rax
