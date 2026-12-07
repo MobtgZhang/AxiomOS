@@ -6,11 +6,13 @@ package AxiomOS.Kernel.Fibers is
    type Mutex is limited private;
    procedure Enable_CPU (CPU : SMP.CPU_Index);
    procedure Start_Service (Participants : Positive; Result : out Status);
-   procedure Submit (Action : not null Work; Argument : U64; CPU : SMP.CPU_Index; Result : out Status);
+   procedure Submit (Action : not null Work; Argument : U64; CPU : SMP.CPU_Index; Result : out Status;
+                     Migratable : Boolean := False);
+   function Drained return Boolean;
    Max_Fibers : constant := 16;
    procedure Admit_Ready (CPU : SMP.CPU_Index; Queue : in out Scheduler.EEVDF.Manager; Result : out Status);
    function Dispatch (CPU : SMP.CPU_Index; Queue : not null access Scheduler.EEVDF.Manager;
-                      Entity : Scheduler.EEVDF.Entity_Id) return Boolean;
+                      Entity : Scheduler.EEVDF.Entity_Id; Donation : SMP.CPU_Index) return Boolean;
    procedure Run (Action : not null Work; Argument : U64; Participants : Positive; Result : out Status);
    procedure Spawn (Action : not null Work; Argument : U64; CPU : SMP.CPU_Index; Result : out Status);
    procedure Yield;

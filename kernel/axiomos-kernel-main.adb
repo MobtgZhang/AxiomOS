@@ -27,7 +27,6 @@ package body AxiomOS.Kernel.Main is
       procedure Ready is
       begin
          HAL.Console.Line ("AXIOM:KERNEL:READY");
-         if Data_Write then Storage_Console.Run; end if;
       end Ready;
    begin
       HAL.CPU.Disable_Interrupts;
@@ -84,11 +83,12 @@ package body AxiomOS.Kernel.Main is
       if S = Unsupported then
          HAL.Console.Line ("AXIOM:USER:HARDWARE:UNSUPPORTED");
          Ready;
+         if Data_Write then Storage_Console.Run; end if;
          HAL.CPU.Halt;
       elsif S /= Success then
          HAL.Console.Put ("user status="); HAL.Console.Hex (U64 (Status'Pos (S)));
          HAL.Console.Panic ("user runtime");
       end if;
-      Users.Serve (Ready'Access);
+      Users.Serve;
    end Entry_Point;
 end AxiomOS.Kernel.Main;

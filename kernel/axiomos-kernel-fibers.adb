@@ -12,10 +12,11 @@ with AxiomOS.SMP.Preemption;
 with AxiomOS.SMP.Work;
 package body AxiomOS.Kernel.Fibers is
    package Fair renames Scheduler.EEVDF;
-   use type U64, Fair.Entity_Id;
+   use type I64, U64, Fair.Entity_Id;
    subtype Slot is Id range 1 .. Id'Last;
    type Phase is (Unused, Ready, Running, Yielding, Parking, Notified, Blocked, Exited, Retiring);
    Stack_Pages : constant := 16;
+   Migration_Interval : constant := 25_000;
    type Control is record
       State : Phase := Unused;
       Stack, Frame, Argument : U64;
@@ -23,6 +24,8 @@ package body AxiomOS.Kernel.Fibers is
       CPU : SMP.CPU_Index;
       Held : Natural := 0;
       Entity : Fair.Entity_Id := Fair.No_Entity;
+      Migratable, At_Yield : Boolean := False;
+      Credit, Migrated_At : U64 := 0;
       Extended : HAL.Context.Extended_Frame;
    end record;
    Fibers : array (Slot) of Control;
@@ -76,7 +79,8 @@ package body AxiomOS.Kernel.Fibers is
       Result := Success;
    end Start_Service;
 
-   procedure Create (Action : not null Work; Argument : U64; CPU : SMP.CPU_Index; Result : out Status) is
+   procedure Create (Action : not null Work; Argument : U64; CPU : SMP.CPU_Index; Result : out Status;
+                     Migratable : Boolean := False) is
       Stack : U64;
    begin
       Result := Invalid_Argument;
@@ -89,7 +93,8 @@ package body AxiomOS.Kernel.Fibers is
             Memory.Physical.Allocate (State.Pages, Stack_Pages, Page_Size, Memory.Physical.Kernel, Stack, Result);
             Locks.Release (State.Kernel_Page_Guard);
             if Result = Success then
-               Fibers (Index) := (Ready, Stack, 0, Argument, Action, CPU, 0, Fair.No_Entity, (others => 0));
+               Fibers (Index) := (State => Ready, Stack => Stack, Frame => 0, Argument => Argument, Action => Action,
+                                  CPU => CPU, Migratable => Migratable, Extended => (others => 0), others => <>);
                HAL.Context.Initialize_Extended (Raw.Number (Fibers (Index).Extended'Address));
                Live := Live + 1;
             end if;
@@ -100,8 +105,18 @@ package body AxiomOS.Kernel.Fibers is
       if Result = Success then Notify (CPU); end if;
    end Create;
 
-   procedure Submit (Action : not null Work; Argument : U64; CPU : SMP.CPU_Index; Result : out Status)
+   procedure Submit (Action : not null Work; Argument : U64; CPU : SMP.CPU_Index; Result : out Status;
+                     Migratable : Boolean := False)
      renames Create;
+
+   function Drained return Boolean is
+      Empty : Boolean;
+   begin
+      Locks.Acquire (Guard);
+      Empty := Live = 0;
+      Locks.Release (Guard);
+      return Empty;
+   end Drained;
 
    procedure Spawn (Action : not null Work; Argument : U64; CPU : SMP.CPU_Index; Result : out Status) is
    begin
@@ -155,28 +170,35 @@ package body AxiomOS.Kernel.Fibers is
       end if;
    end Tick;
 
-   procedure Migrate (CPU : SMP.CPU_Index; Result : out Status) is
+   procedure Suspend (CPU : SMP.CPU_Index; Automatic : Boolean; Result : out Status) is
       Executing : constant Id := Current;
       Saved : U64 := 0;
    begin
       Result := Invalid_Argument;
       if Executing = No_Fiber or else not Serviced (CPU) then return; end if;
-      if Locals (CPU_Index).Preemptible then return; end if;
+      if Locals (CPU_Index).Preemptible or else SMP.Preemption.Spin_Protected then return; end if;
       HAL.CPU.Mask_Interrupts (Saved);
       if Locals (CPU_Index).Managed and then Saved = 0 then return; end if;
       Locks.Acquire (Guard);
       Fibers (Executing).CPU := CPU;
       Fibers (Executing).State := Yielding;
+      Fibers (Executing).At_Yield := Automatic and then Locals (CPU_Index).Managed and then
+        Fibers (Executing).Migratable and then Fibers (Executing).Held = 0;
       Locks.Release (Guard);
       Switch_Back (Executing);
       HAL.CPU.Restore_Interrupts (Saved);
       Result := Success;
+   end Suspend;
+
+   procedure Migrate (CPU : SMP.CPU_Index; Result : out Status) is
+   begin
+      Suspend (CPU, False, Result);
    end Migrate;
 
    procedure Yield is
       Result : Status;
    begin
-      Migrate (CPU_Index, Result);
+      Suspend (CPU_Index, True, Result);
       if Result /= Success then HAL.Console.Panic ("yield outside kernel fiber"); end if;
    end Yield;
 
@@ -258,15 +280,17 @@ package body AxiomOS.Kernel.Fibers is
       Locks.Acquire (Guard);
       for Item of Fibers loop
          if Item.State = Ready and then Item.CPU = CPU and then Item.Entity = Fair.No_Entity then
-            Fair.Enqueue (Queue, Fair.Weight_Unit, 1, Item.Entity, Result);
+            Fair.Enqueue (Queue, Fair.Weight_Unit, 1, Item.Entity, Result, Credit => Item.Credit);
             exit when Result /= Success;
+            Item.Credit := 0;
          end if;
       end loop;
       Locks.Release (Guard);
    end Admit_Ready;
 
    function Run_One (CPU : SMP.CPU_Index; Queue : access Fair.Manager := null;
-                     Entity : Fair.Entity_Id := Fair.No_Entity) return Boolean is
+                     Entity : Fair.Entity_Id := Fair.No_Entity;
+                     Donation : SMP.CPU_Index := SMP.CPU_Index'Last) return Boolean is
       Scheduler : Local renames Locals (CPU);
       Selected : Id := No_Fiber;
       Destination : SMP.CPU_Index := CPU;
@@ -283,6 +307,7 @@ package body AxiomOS.Kernel.Fibers is
               Fibers (Index).Entity = Entity then
                Selected := Index;
                Fibers (Index).State := Running;
+               Fibers (Index).At_Yield := False;
                exit;
             end if;
          end;
@@ -307,6 +332,17 @@ package body AxiomOS.Kernel.Fibers is
       Locks.Acquire (Guard);
       if Queue /= null then
          Fair.Tick (Queue.all);
+         declare
+            Item : Control renames Fibers (Selected);
+            Now : constant U64 := HAL.Clock.Now;
+         begin
+            if Donation /= CPU and then Serviced (Donation) and then Item.State = Yielding and then Item.At_Yield and then
+              (Item.Migrated_At = 0 or else Now - Item.Migrated_At >= Migration_Interval) then
+               Item.Credit := U64 (I64'Max (0, Fair.Lag (Queue.all, Entity)));
+               Item.CPU := Donation;
+               Item.Migrated_At := Now;
+            end if;
+         end;
          if Fibers (Selected).State not in Yielding | Notified or else Fibers (Selected).CPU /= CPU then
             Fair.Remove (Queue.all, Entity, Result);
             if Result /= Success then HAL.Console.Panic ("kernel fiber run queue"); end if;
@@ -344,8 +380,8 @@ package body AxiomOS.Kernel.Fibers is
    end Run_One;
 
    function Dispatch (CPU : SMP.CPU_Index; Queue : not null access Fair.Manager;
-                      Entity : Fair.Entity_Id) return Boolean is
-     (Run_One (CPU, Queue, Entity));
+                      Entity : Fair.Entity_Id; Donation : SMP.CPU_Index) return Boolean is
+     (Run_One (CPU, Queue, Entity, Donation));
 
    procedure Run_On_CPU (CPU : SMP.CPU_Index; Result : out Status) is
       Last_Progress : U64 := HAL.Clock.Now;

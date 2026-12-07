@@ -11,6 +11,7 @@ package AxiomOS.Drivers.Virtio_Block is
    subtype Sector is Bytes (0 .. Sector_Size - 1);
    function Can_Park_IO return Boolean;
    function Interrupts_Enabled return Boolean;
+   procedure Set_Completion_Owner (CPU, Hardware_Id : U64; Result : out Status);
    procedure Start_Read (LBA : U64; Ticket : out Request_Ticket; Result : out Status;
                          Wake_Scheduler : Boolean := False; Length : Positive := Sector_Size);
    procedure Start_Write (LBA : U64; Buffer : Bytes; Ticket : out Request_Ticket; Result : out Status;

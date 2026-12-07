@@ -13,17 +13,21 @@ package body AxiomOS.Kernel.Storage_Console is
    Slot_Size : constant := 128;
    Help : constant String := "show | save TEXT | read PATH OFFSET COUNT | write PATH OFFSET TEXT | " &
      "create PATH | grow PATH LENGTH | remove PATH | uname -a | halt";
-   procedure Read_Line (Line : out String; Length : out Natural; Valid : out Boolean) is
+   Line : String (1 .. Slot_Size + 156);
+   Length : Natural := 0;
+   Valid : Boolean := True;
+   Active : Boolean := False;
+   Table : IO.Handle_Table;
+
+   function Read_Line return Boolean is
       Byte : U32;
    begin
-      Length := 0;
-      Valid := True;
-      loop
+      for Attempt in 1 .. 64 loop
          Byte := HAL.CPU.Serial_Try_Get;
-         if Byte = 256 then HAL.CPU.Pause;
+         if Byte = 256 then return False;
          elsif Byte = 10 or else Byte = 13 then
             if Length > 0 or else not Valid then
-               HAL.Console.Line (""); return;
+               HAL.Console.Line (""); return True;
             end if;
          elsif Byte = 8 or else Byte = 127 then
             if Length > 0 and then Valid then
@@ -39,6 +43,7 @@ package body AxiomOS.Kernel.Storage_Console is
             end if;
          end if;
       end loop;
+      return False;
    end Read_Line;
 
    function Decimal (Text : String; Value : out U64) return Boolean is
@@ -134,46 +139,58 @@ package body AxiomOS.Kernel.Storage_Console is
       Users.Edit_File (VFS.Mounts.Grow, Arguments (Arguments'First .. Split - 1), Length, Result);
    end Grow_Command;
 
-   procedure Run is
-      Table : IO.Handle_Table;
+   procedure Start is
+   begin
+      Table := (others => <>);
+      HAL.Console.Line ("EXT data console: " & Help);
+      HAL.Console.Put ("axiom> ");
+      Active := True;
+   end Start;
+
+   procedure Poll is
       Data : Bytes (1 .. Slot_Size) := (others => 0);
-      Line : String (1 .. Slot_Size + 156);
-      Length : Natural;
-      Valid : Boolean;
       Result : Status;
    begin
-      HAL.Console.Line ("EXT data console: " & Help);
-      loop
-         HAL.Console.Put ("axiom> ");
-         Read_Line (Line, Length, Valid);
-         if not Valid then HAL.Console.Line ("line too long");
-         elsif Line (1 .. Length) = "halt" then return;
-         elsif Line (1 .. Length) = "uname -a" then
-            HAL.Console.Line ("AxiomOS " & Architecture.Name & " 0.1.0-dev AxiomOS");
-         elsif Line (1 .. Length) = "show" then
-            Transfer (Table, Slot_Path, 0, Data, False, True, "");
-         elsif Length >= 5 and then Line (1 .. 5) = "save " then
-            if Length > Slot_Size + 5 then HAL.Console.Line ("text too long");
-            else
-               Data := (others => Character'Pos (' '));
-               for Index in 6 .. Length loop Data (Index - 5) := Character'Pos (Line (Index)); end loop;
-               Transfer (Table, Slot_Path, 0, Data, True, False, "saved");
-            end if;
-         elsif Length > 5 and then Line (1 .. 5) = "read " then
-            File_Command (Table, Line (6 .. Length), False);
-         elsif Length > 6 and then Line (1 .. 6) = "write " then
-            File_Command (Table, Line (7 .. Length), True);
-         elsif Length > 7 and then Line (1 .. 7) = "create " then
-            Users.Edit_File (VFS.Mounts.Create, Line (8 .. Length), 0, Result);
-            HAL.Console.Line (Status'Image (Result));
-         elsif Length > 5 and then Line (1 .. 5) = "grow " then
-            Grow_Command (Line (6 .. Length), Result);
-            HAL.Console.Line (Status'Image (Result));
-         elsif Length > 7 and then Line (1 .. 7) = "remove " then
-            Users.Edit_File (VFS.Mounts.Remove, Line (8 .. Length), 0, Result);
-            HAL.Console.Line (Status'Image (Result));
-         else HAL.Console.Line (Help);
+      if not Active or else not Read_Line then return; end if;
+      if not Valid then HAL.Console.Line ("line too long");
+      elsif Line (1 .. Length) = "halt" then Active := False; return;
+      elsif Line (1 .. Length) = "uname -a" then
+         HAL.Console.Line ("AxiomOS " & Architecture.Name & " 0.1.0-dev AxiomOS");
+      elsif Line (1 .. Length) = "show" then
+         Transfer (Table, Slot_Path, 0, Data, False, True, "");
+      elsif Length >= 5 and then Line (1 .. 5) = "save " then
+         if Length > Slot_Size + 5 then HAL.Console.Line ("text too long");
+         else
+            Data := (others => Character'Pos (' '));
+            for Index in 6 .. Length loop Data (Index - 5) := Character'Pos (Line (Index)); end loop;
+            Transfer (Table, Slot_Path, 0, Data, True, False, "saved");
          end if;
+      elsif Length > 5 and then Line (1 .. 5) = "read " then
+         File_Command (Table, Line (6 .. Length), False);
+      elsif Length > 6 and then Line (1 .. 6) = "write " then
+         File_Command (Table, Line (7 .. Length), True);
+      elsif Length > 7 and then Line (1 .. 7) = "create " then
+         Users.Edit_File (VFS.Mounts.Create, Line (8 .. Length), 0, Result);
+         HAL.Console.Line (Status'Image (Result));
+      elsif Length > 5 and then Line (1 .. 5) = "grow " then
+         Grow_Command (Line (6 .. Length), Result);
+         HAL.Console.Line (Status'Image (Result));
+      elsif Length > 7 and then Line (1 .. 7) = "remove " then
+         Users.Edit_File (VFS.Mounts.Remove, Line (8 .. Length), 0, Result);
+         HAL.Console.Line (Status'Image (Result));
+      else HAL.Console.Line (Help);
+      end if;
+      Length := 0;
+      Valid := True;
+      HAL.Console.Put ("axiom> ");
+   end Poll;
+
+   procedure Run is
+   begin
+      Start;
+      while Active loop
+         Poll;
+         HAL.CPU.Pause;
       end loop;
    end Run;
 end AxiomOS.Kernel.Storage_Console;

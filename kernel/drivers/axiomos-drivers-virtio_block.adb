@@ -31,15 +31,16 @@ package body AxiomOS.Drivers.Virtio_Block is
       Payload_Length : Natural;
    end record;
    type Async_Request is record
-      Ticket : Request_Ticket := Invalid_Ticket with Atomic;
-      Wake_Scheduler : Boolean with Atomic;
-      Notified : Boolean with Atomic;
+      Ticket : Request_Ticket := Invalid_Ticket;
       Operation : U32;
       Transfer : Completion;
       Outcome : Status;
    end record;
    Requests : array (Slot_Index) of Async_Request;
    Active_Count : Natural := 0 with Atomic;
+   Completion_CPU : U64 := 0 with Atomic;
+   Completion_Hardware_Id : U64 := 0 with Atomic;
+   Wake_On_IRQ : Boolean := False with Atomic;
    Flush_Active : Boolean := False;
    IRQ_Used_Index : U16 with Atomic;
    Request_In : constant U32 := 0;
@@ -59,36 +60,38 @@ package body AxiomOS.Drivers.Virtio_Block is
    function Header_Offset (Slot : Slot_Index) return U64 is (512 + 64 * U64 (Slot));
    function Used_Entry (Index : U16) return U64 is (DMA + 260 + U64 (Index mod Queue_Size) * 8);
    function Interrupt_Handler return Boolean is
-      Head : U32;
-      Cursor : U16;
       Observed : U16;
-      Wake : Boolean := False;
+      Cursor : constant U16 := Used_Index;
+      Owner : constant U64 := Completion_CPU;
+      Sent : Boolean;
+      pragma Unreferenced (Sent);
    begin
       if HAL.Interrupts.Block_Uses_Line and then (Raw.Load8 (ISR) and 1) = 0 then return False; end if;
-      Cursor := Used_Index;
       Observed := Raw.Load16 (DMA + 258);
       DMA_Buffers.Sync_For_CPU;
       if Observed = Cursor then return False; end if;
       IRQ_Sequence := IRQ_Sequence + 1;
       if Active_Count = 0 then return False; end if;
       IRQ_Used_Index := Observed;
-      if Observed - Cursor > Queue_Size then return False; end if;
-      while Cursor /= Observed loop
-         Head := Raw.Load32 (Used_Entry (Cursor));
-         if Head mod 3 = 0 and then Head / 3 <= U32 (Slot_Index'Last) then
-            declare
-               Request : Async_Request renames Requests (Slot_Index (Head / 3));
-            begin
-               if Request.Ticket /= Invalid_Ticket and then not Request.Notified then
-                  Request.Notified := True;
-                  Wake := Wake or Request.Wake_Scheduler;
-               end if;
-            end;
-         end if;
-         Cursor := Cursor + 1;
-      end loop;
-      return Wake;
+      if not Wake_On_IRQ then return False; end if;
+      if Owner = HAL.CPU.Local_Index then return True; end if;
+      HAL.CPU.Fence;
+      Sent := HAL.Interrupts.Send_Reschedule (Owner, Completion_Hardware_Id);
+      return False;
    end Interrupt_Handler;
+
+   procedure Set_Completion_Owner (CPU, Hardware_Id : U64; Result : out Status) is
+   begin
+      SMP.Locks.Acquire (Queue_Lock);
+      Result := Busy;
+      if Active_Count = 0 and then HAL.Interrupts.Block_Is_Destination then
+         IRQ_Used_Index := Used_Index;
+         Completion_Hardware_Id := Hardware_Id;
+         Completion_CPU := CPU;
+         Result := Success;
+      end if;
+      SMP.Locks.Release (Queue_Lock);
+   end Set_Completion_Owner;
 
    procedure Mask_Interrupts is
    begin
@@ -219,13 +222,13 @@ package body AxiomOS.Drivers.Virtio_Block is
       Ready := True; Result := Success;
    end Initialize;
    procedure Publish (Operation : U32; LBA : U64; Payload_Length : Natural; Request : out Completion;
-                      Slot : Slot_Index := Slot_Index'First) is
+                      Slot : Slot_Index := Slot_Index'First; Asynchronous : Boolean := False) is
       Head : constant U16 := U16 (Slot) * 3;
       Descriptors : constant U64 := DMA + U64 (Head) * 16;
       Header : constant U64 := Header_Offset (Slot);
       Bus : constant U64 := DMA_Buffers.Bus_Address (Queue_DMA);
    begin
-      Request.Uses_IRQ := IRQ_Mode and then HAL.Interrupts.Block_Is_Destination;
+      Request.Uses_IRQ := IRQ_Mode and then (Asynchronous or else HAL.Interrupts.Block_Is_Destination);
       Request.IRQ := IRQ_Sequence;
       Request.Expected_Written := (if Operation = Request_In then U32 (Payload_Length) + 1 else 1);
       Request.Payload_Length := Payload_Length;
@@ -300,17 +303,18 @@ package body AxiomOS.Drivers.Virtio_Block is
    end Submit;
 
    function Can_Park_IO return Boolean is
-     (HAL.Interrupts.Block_Is_Destination and then IRQ_Mode);
+     (IRQ_Mode and then HAL.CPU.Local_Index = Completion_CPU);
 
    function Interrupts_Enabled return Boolean is (IRQ_Mode);
 
    function Request_Signalled (Ticket : Request_Ticket) return Boolean is
-     (Ticket /= Invalid_Ticket and then HAL.Interrupts.Block_Is_Destination and then
-      (for some Request of Requests => Request.Ticket = Ticket and then Request.Notified));
+     (Ticket /= Invalid_Ticket and then Can_Park_IO and then
+      (for some Request of Requests => Request.Ticket = Ticket and then
+        (Request.Outcome /= Would_Block or else IRQ_Used_Index - Used_Index in 1 .. U16 (Active_Count))));
 
    function Request_Timed_Out (Ticket : Request_Ticket) return Boolean is
    begin
-      if Ticket /= Invalid_Ticket and then HAL.Interrupts.Block_Is_Destination then
+      if Ticket /= Invalid_Ticket and then Can_Park_IO then
          for Request of Requests loop
             if Request.Ticket = Ticket then
                return not Ready or else HAL.Clock.Now - Request.Transfer.Started >= 5_000_000;
@@ -337,17 +341,21 @@ package body AxiomOS.Drivers.Virtio_Block is
       then Result := Invalid_Argument;
       elsif Last_Ticket = Request_Ticket'Last then Result := No_Space;
       else
-         if Active_Count = 0 then IRQ_Used_Index := Used_Index; end if;
+         if Active_Count = 0 then
+            IRQ_Used_Index := Used_Index;
+            Wake_On_IRQ := False;
+         end if;
+         if Wake_Scheduler then Wake_On_IRQ := True; end if;
          for Candidate in Requests'Range loop
             if Requests (Candidate).Ticket = Invalid_Ticket then Slot := Candidate; exit; end if;
          end loop;
          Last_Ticket := Last_Ticket + 1;
          if Operation = Request_Out then Raw.Copy (DMA + Payload_Offset (Slot), Source, U64 (Payload_Length)); end if;
-         Requests (Slot) := (Last_Ticket, Wake_Scheduler, False, Operation, (others => <>), Would_Block);
+         Requests (Slot) := (Last_Ticket, Operation, (others => <>), Would_Block);
          Active_Count := Active_Count + 1;
          Flush_Active := Operation = Request_Flush;
          Ticket := Last_Ticket;
-         Publish (Operation, LBA, Payload_Length, Requests (Slot).Transfer, Slot);
+         Publish (Operation, LBA, Payload_Length, Requests (Slot).Transfer, Slot, Asynchronous => True);
          Result := Success;
       end if;
       SMP.Locks.Release (Queue_Lock);
@@ -377,7 +385,7 @@ package body AxiomOS.Drivers.Virtio_Block is
       HAL.Interrupts.Block_Wait_Window;
       Observed := IRQ_Used_Index;
       DMA_Buffers.Sync_For_CPU;
-      if Observed - Used_Index > U16 (Active_Count) then Ready := False; return; end if;
+      if Observed - Used_Index > U16 (Active_Count) then return; end if;
       while Used_Index /= Observed loop
          Head := Raw.Load32 (Used_Entry (Used_Index));
          if Head mod 3 /= 0 or else Head / 3 > U32 (Slot_Index'Last) then Ready := False; return; end if;
@@ -406,7 +414,7 @@ package body AxiomOS.Drivers.Virtio_Block is
                Request : Async_Request renames Requests (Slot);
             begin
                if Request.Ticket = Ticket then
-                  if not HAL.Interrupts.Block_Is_Destination then Result := Unsupported;
+                  if not Can_Park_IO then Result := Unsupported;
                   elsif Request.Operation = Request_In and then Buffer'Length < Request.Transfer.Payload_Length then
                      Result := Invalid_Argument;
                   else
