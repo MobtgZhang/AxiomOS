@@ -9,6 +9,12 @@ package body User_Init is
      (Word (System.Storage_Elements.To_Integer (A)));
    Thread_Path : aliased constant String := "/etc/motd";
    Thread_Count : Word := 0 with Atomic;
+   Thread_At_Lock : Boolean := False with Atomic;
+   Wait_Child : constant Word := 2 ** 31 + 10;
+   Orphan_Parent : constant Word := 2 ** 31 + 11;
+   Orphan_Live : constant Word := 2 ** 31 + 12;
+   Orphan_Exited : constant Word := 2 ** 31 + 13;
+   Payload_Byte : aliased constant String := "!";
    procedure Finish (Code : Word) with No_Return;
    procedure Finish (Code : Word) is
       Reply : constant Word := Call (0, Code, 0, 0);
@@ -16,6 +22,20 @@ package body User_Init is
    begin
       loop null; end loop;
    end Finish;
+
+   function Wait_Or_Release (Child : Word) return Word is
+      Reply : constant Word := Call (6, Child, 0, 0);
+   begin
+      if Reply = Wait_Child then return 1; end if;
+      if Reply = 0 - 7 and then Call (9, Child, Pointer (Payload_Byte'Address), 1) = 1 then return 2; end if;
+      return 3;
+   end Wait_Or_Release;
+
+   procedure Wait_Worker (Child : Word) with Convention => C;
+   procedure Wait_Worker (Child : Word) is
+   begin
+      Finish (Wait_Or_Release (Child));
+   end Wait_Worker;
 
    procedure Thread_Worker (Argument : Word) with Convention => C;
    procedure Thread_Worker (Argument : Word) is
@@ -33,6 +53,7 @@ package body User_Init is
    begin
       if Stack_Cell /= 0 then Finish (60); end if;
       Stack_Cell := Argument;
+      if Argument = 92 then Thread_At_Lock := True; end if;
       if Call (17, 1, 0, 0) /= 0 then Finish (61); end if;
       Thread_Count := Thread_Count + 1;
       if Call (18, 1, 0, 0) /= 0 then Finish (62); end if;
@@ -53,6 +74,7 @@ package body User_Init is
         Call (14, File, 0, 1) /= Count or else Call (8, Base, 8192, 0) /= 0 or else
         Call (1, File, Cross_Page, Buffer'Length) /= 0 - 6 or else Call (14, File, 0, 1) /= Count or else
         Call (4, File, 0, 0) /= 0 then Finish (76); end if;
+      if Argument = 91 and then Call (17, 2, 0, 0) /= 0 then Finish (62); end if;
       Finish (Argument);
    end Thread_Worker;
 
@@ -77,9 +99,17 @@ package body User_Init is
       Ranges_Passed : aliased constant String := "AXIOM:USER:MAP-RANGES:PASS" & Character'Val (10);
       Files_Passed : aliased constant String := "AXIOM:USER:FILES:PASS" & Character'Val (10);
       Init_Path : aliased constant String := "/bin/init";
+      Missing_Path : aliased constant String := "/bin/missing-job";
       Process_Passed : aliased constant String := "AXIOM:USER:SPAWN-IPC:PASS" & Character'Val (10);
       Parcel : aliased String (1 .. 9) with Volatile;
-      Payload_Byte : aliased constant String := "!";
+      function Parcel_Sender return Word is
+         Sender : Word := 0;
+      begin
+         for Index in reverse 1 .. 8 loop
+            Sender := 256 * Sender + Word (Character'Pos (Parcel (Index)));
+         end loop;
+         return Sender;
+      end Parcel_Sender;
       Child : Word;
       Thread_Passed : aliased constant String := "AXIOM:SCHED:RESIDENT-THREADS:PASS" & Character'Val (10);
       Worker_Entry : constant Word := Pointer (Thread_Worker'Address);
@@ -107,38 +137,84 @@ package body User_Init is
          if Call (10, Pointer (Parcel'Address), 8, 0) /= 0 - 2 or else
            Call (10, 16#100000#, 9, 0) /= 0 - 6 or else
            Call (10, Pointer (Parcel'Address), 9, 0) /= 9 or else Parcel (9) /= '!' then Exit_With (55); end if;
-         for Index in 1 .. 8 loop
-            if Word (Character'Pos (Parcel (Index))) /= (Child / 2 ** (8 * (Index - 1))) mod 256 then Exit_With (56); end if;
-         end loop;
+         if Parcel_Sender /= Child then Exit_With (56); end if;
          if Call (5, Pointer (Path'Address), Path'Length, 0) /= 0 - 13 or else
            Call (6, Child, 0, 0) /= 0 - 10 then Exit_With (53); end if;
          if Call (6, Child, 0, 0) /= 0 - 10 or else Call (10, Pointer (Parcel'Address), 9, 0) /= 0 - 8 or else
            Call (9, Child, Pointer (Payload_Byte'Address), 1) /= 0 - 10 then Exit_With (57); end if;
          Ignore := Call (2, 257, Pointer (Process_Passed'Address), Process_Passed'Length);
       end Check_Processes;
+      procedure Yield_For (Duration : Word);
+
       procedure Check_Threads is
          First, Reused, Peer, Moved : Word;
+         Started : Word;
       begin
          if Call (19, 16#100000#, 0, 0) /= 0 - 6 then Exit_With (66); end if;
          First := Call (19, Worker_Entry, 91, 0);
          if First /= 2 or else Call (17, 1, 0, 0) /= 0 or else Call (18, 1, 0, 0) /= 0 or else
-           Call (20, First, 0, 0) /= 91 then Exit_With (67); end if;
+           Call (20, First, 0, 0) /= 91 or else Call (17, 2, 0, 0) /= 0 or else
+           Call (18, 2, 0, 0) /= 0 or else Call (20, 1, 0, 0) /= 0 - 2 then Exit_With (67); end if;
          Moved := Call (24, 1, 0, 0);
          if Moved /= 1 and then Moved /= 0 - 2 then Exit_With (77); end if;
+         if Call (18, 1, 0, 0) /= 0 - 6 or else Call (17, 1, 0, 0) /= 0 or else
+           Call (17, 1, 0, 0) /= 0 - 2 then Exit_With (68); end if;
          Reused := Call (19, Worker_Entry, 92, 0);
+         if Reused /= 258 then Exit_With (68); end if;
+         Started := Call (11, 0, 0, 0);
+         while not Thread_At_Lock loop
+            if Call (12, 0, 0, 0) /= 0 or else Call (11, 0, 0, 0) - Started > 5_000_000 then Exit_With (68); end if;
+         end loop;
+         Yield_For (50_000);
+         if Call (18, 1, 0, 0) /= 0 then Exit_With (68); end if;
          if Call (24, 0, 0, 0) /= 0 then Exit_With (78); end if;
-         if Reused /= 258 or else Call (20, First, 0, 0) /= 0 - 4 or else
+         if Call (20, First, 0, 0) /= 0 - 4 or else
            Call (20, Reused, 0, 0) /= 92 or else Thread_Count /= 2 then Exit_With (68); end if;
          Peer := Call (5, Pointer (Init_Path'Address), Init_Path'Length, 2 ** 31 + 3);
          if Peer = 0 or else Peer >= 2 ** 63 or else Call (20, Reused, 0, 0) /= 0 - 4 or else
            Call (6, Peer, 0, 0) /= 93 then Exit_With (69); end if;
          Ignore := Call (2, 257, Pointer (Thread_Passed'Address), Thread_Passed'Length);
       end Check_Threads;
+      procedure Yield_For (Duration : Word) is
+         Start : constant Word := Call (11, 0, 0, 0);
+      begin
+         while Call (11, 0, 0, 0) - Start < Duration loop
+            if Call (12, 0, 0, 0) /= 0 then Exit_With (80); end if;
+         end loop;
+      end Yield_For;
+      function Spawn (Mode : Word) return Word is
+         Id : constant Word := Call (5, Pointer (Init_Path'Address), Init_Path'Length, Mode);
+      begin
+         if Id = 0 or else Id >= 2 ** 63 then Exit_With (81); end if;
+         return Id;
+      end Spawn;
+      procedure Check_Owner_Protocol is
+         Worker, Outcome, Joined : Word;
+      begin
+         Child := Spawn (Wait_Child);
+         if Call (6, 255, 0, 0) /= 0 - 10 or else Call (9, Child, 16#100000#, 1) /= 0 - 6 then
+            Exit_With (82);
+         end if;
+         Worker := Call (19, Pointer (Wait_Worker'Address), Child, 0);
+         if Worker = 0 or else Worker >= 2 ** 63 then Exit_With (83); end if;
+         Outcome := Wait_Or_Release (Child);
+         Joined := Call (20, Worker, 0, 0);
+         if Outcome not in 1 .. 2 or else Joined /= 3 - Outcome or else Call (6, Child, 0, 0) /= 0 - 10 then
+            Exit_With (84);
+         end if;
+         Child := Spawn (Orphan_Exited);
+         Yield_For (1_000_000);
+         if Call (6, Child, 0, 0) /= Orphan_Exited then Exit_With (85); end if;
+         Child := Spawn (Orphan_Parent);
+         if Call (6, Child, 0, 0) /= Orphan_Parent then Exit_With (85); end if;
+      end Check_Owner_Protocol;
    begin
       if Argument = 2 ** 31 then
          Check_Owner_Fault;
          Check_Processes;
          Check_Threads;
+         Check_Owner_Protocol;
+         if Call (5, Pointer (Missing_Path'Address), Missing_Path'Length, 0) /= 0 - 4 then Exit_With (79); end if;
          Exit_With (0);
       elsif Argument in 2 ** 31 + 1 .. 2 ** 31 + 2 then
          if Call (12, 0, 0, 0) /= 0 then Exit_With (58); end if;
@@ -151,6 +227,24 @@ package body User_Init is
          while Call (11, 0, 0, 0) - Clock < 300_000 loop
             if Call (12, 0, 0, 0) /= 0 then Exit_With (58); end if;
          end loop;
+         Exit_With (Argument);
+      elsif Argument = Wait_Child then
+         loop
+            Count := Call (10, Pointer (Parcel'Address), Parcel'Length, 0);
+            exit when Count /= 0 - 8;
+            if Call (12, 0, 0, 0) /= 0 then Exit_With (86); end if;
+         end loop;
+         if Count /= 9 or else Parcel (9) /= '!' or else Call (6, Parcel_Sender, 0, 0) /= 0 - 6 then
+            Exit_With (87);
+         end if;
+         Exit_With (Argument);
+      elsif Argument = Orphan_Parent then
+         Child := Spawn (Orphan_Exited);
+         Yield_For (100_000);
+         Child := Spawn (Orphan_Live);
+         Exit_With (Argument);
+      elsif Argument = Orphan_Exited or else Argument = Orphan_Live then
+         if Argument = Orphan_Live then Yield_For (500_000); end if;
          Exit_With (Argument);
       elsif Argument /= 0 then
          if Argument = 73 then Check_Owner_Fault; end if;
